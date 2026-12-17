@@ -14,7 +14,7 @@ use std::thread;
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
-use crate::actions::{self, Cancelled, GiveOpts, MsgState};
+use crate::actions::{self, Cancelled, DroidFile, GiveOpts, MsgState};
 use crate::cli::CliError;
 use crate::config::ConfigError;
 use crate::paths::Ctx;
@@ -291,6 +291,12 @@ impl Server {
                 actions::set_paused(&self.ctx, req_s("droid")?, paused)?;
                 Ok(Resp::json(200, json!({"paused": paused})))
             }
+            "/api/droid/save" => {
+                let which = DroidFile::parse(req_s("file")?)
+                    .ok_or_else(|| CliError("file must be persona, memory, standing or config".into()))?;
+                actions::save_droid_file(&self.ctx, req_s("droid")?, which, req_s("content")?, req_s("base")?)?;
+                Ok(Resp::json(200, json!({"saved": true})))
+            }
             _ => Ok(Resp::err(404, "not found")),
         }
     }
@@ -298,7 +304,7 @@ impl Server {
 
 fn error_resp(e: &anyhow::Error) -> Resp {
     if let Some(c) = e.downcast_ref::<CliError>() {
-        let status = if c.0.contains("changed: it is now") {
+        let status = if c.0.contains("changed: it is now") || c.0.contains("it was edited since") {
             409
         } else if c.0.starts_with("no task") {
             404

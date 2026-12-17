@@ -296,6 +296,32 @@ function chatNodes(tl, d) {
   return out;
 }
 
+// An open edit of persona/memory/orders/config. While set, polling never redraws the inspector.
+// `base` is what the editor started from; the server refuses the save if the file moved on.
+let editing = null;
+function editor(d) {
+  const e = editing;
+  const msg = h('div', { class: 'dim', role: 'status' });
+  const ta = h('textarea', { class: 'edit', spellcheck: e.tab !== 'config' ? 'true' : 'false', 'aria-label': 'edit ' + e.tab }, e.text);
+  const save = h('button', { class: 'btn sm primary', onclick: async () => {
+    save.disabled = true; msg.textContent = 'Saving…';
+    try {
+      await api('/api/droid/save', { droid: e.droid, file: e.tab, content: ta.value, base: e.base });
+      editing = null; D.dsig = null; msg.textContent = '';
+      await tick(true);
+      drawInspector(true);
+    } catch (err) {
+      msg.textContent = err.message; save.disabled = false;
+      if (/edited since/.test(err.message)) fill(tools, cancel, reload, save);
+    }
+  } }, 'Save');
+  ta.addEventListener('input', () => { e.text = ta.value; });
+  const cancel = h('button', { class: 'btn sm', onclick: () => { editing = null; drawInspector(true); } }, 'Cancel');
+  const reload = h('button', { class: 'btn sm', onclick: () => { const cur = D.data.d[e.tab] || ''; editing = { ...e, base: cur, text: cur }; drawInspector(true); } }, 'Discard mine, reload');
+  const tools = h('span', { class: 'row' }, cancel, save);
+  return [h('div', { class: 'row' }, h('b', {}, 'Editing ' + e.tab), h('span', { class: 'sp' }), tools), ta, msg];
+}
+
 function inspector(d, o, tl) {
   const tabs = [['overview', 'Overview'], ['persona', 'Persona'], ['memory', 'Memory'], ['standing', 'Orders'], ['config', 'Config']];
   const tasks = (d.tasks || []);
@@ -323,18 +349,27 @@ function inspector(d, o, tl) {
         tasks.length ? h('div', { class: 'mini' }, tasks.slice(0, 8).map(t => h('div', { class: 'li', onclick: goTo('#/task/' + t.id) }, h('span', { class: 'ti' }, '#' + t.id + ' ' + t.title), pill(t.status)))) : h('div', { class: 'dim' }, 'None')),
     ];
   } else {
-    const txt = { persona: d.persona, memory: d.memory, standing: d.standing, config: d.config }[inspTab];
-    body = h('div', { class: 'doc' + (inspTab === 'config' ? '' : ' prose') }, txt && txt.trim() ? txt : '(empty)');
+    const txt = { persona: d.persona, memory: d.memory, standing: d.standing, config: d.config }[inspTab] || '';
+    body = editing && editing.droid === d.name && editing.tab === inspTab ? editor(d) : [
+      h('div', { class: 'row' }, h('span', { class: 'sp' }),
+        h('button', { class: 'btn sm', onclick: () => { editing = { droid: d.name, tab: inspTab, base: txt, text: txt }; drawInspector(true); } }, 'Edit')),
+      h('div', { class: 'doc' + (inspTab === 'config' ? '' : ' prose') }, txt.trim() ? txt : '(empty)'),
+    ];
   }
   return [
     h('div', { class: 'hd' }, avatar(d.name, 56, dispState(d)), h('b', {}, d.name), pill(dispState(d), d.blocked ? 'needs you' : d.state)),
-    h('div', { class: 'seg' }, tabs.map(([k, l]) => h('button', { class: inspTab === k ? 'on' : '', onclick: () => { inspTab = k; drawInspector(); } }, l))),
+    h('div', { class: 'seg' }, tabs.map(([k, l]) => h('button', { class: inspTab === k ? 'on' : '', disabled: !!editing && editing.droid === d.name, onclick: () => { inspTab = k; drawInspector(); } }, l))),
     body,
   ];
 }
 
 let D = null; // current droid view state
-function drawInspector() { if (D && D.data) fill(D.insp, inspector(D.data.d, OV, D.data.tl)); }
+// Polling must not clobber a text area being typed in; explicit changes pass force.
+function drawInspector(force) {
+  if (!D || !D.data) return;
+  if (!force && editing && D.insp.querySelector('textarea.edit')) return;
+  fill(D.insp, inspector(D.data.d, OV, D.data.tl));
+}
 
 async function render() {
   if (!D || !D.data) return;

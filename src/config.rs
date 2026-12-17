@@ -239,8 +239,7 @@ fn type_name(v: &toml::Value) -> &'static str {
     }
 }
 
-fn read_toml(f: &Path) -> Result<toml::Table, ConfigError> {
-    let text = fs::read_to_string(f).map_err(|e| ConfigError(format!("{}: {e}", f.display())))?;
+fn parse_toml(f: &Path, text: &str) -> Result<toml::Table, ConfigError> {
     text.parse::<toml::Table>().map_err(|e| ConfigError(format!("{}: {}", f.display(), e.message())))
 }
 
@@ -254,7 +253,15 @@ pub fn load(ctx: &Ctx, name: &str, warn: bool) -> Result<DroidConfig, ConfigErro
     if !f.exists() {
         return err(format!("no such droid: {name} (create it with: droid new {name})"));
     }
-    let raw = read_toml(&f)?;
+    let text = fs::read_to_string(&f).map_err(|e| ConfigError(format!("{}: {e}", f.display())))?;
+    parse_config(name, dir, &text, warn)
+}
+
+/// Parse and validate the text of `<dir>/droid.toml` without touching disk, so an edit can
+/// be checked before it replaces the file.
+pub fn parse_config(name: &str, dir: PathBuf, text: &str, warn: bool) -> Result<DroidConfig, ConfigError> {
+    let f = dir.join("droid.toml");
+    let raw = parse_toml(&f, text)?;
     let mut cfg = DroidConfig::new(name, dir);
     for (k, v) in &raw {
         let wrong =
@@ -344,7 +351,8 @@ pub fn load_global(ctx: &Ctx) -> Result<GlobalConfig, ConfigError> {
     if !f.exists() {
         return Ok(g);
     }
-    let raw = read_toml(&f)?;
+    let text = fs::read_to_string(&f).map_err(|e| ConfigError(format!("{}: {e}", f.display())))?;
+    let raw = parse_toml(&f, &text)?;
     for (k, v) in &raw {
         let wrong = |want: &str| ConfigError(format!("{}: {k} should be {want}, got {v}", f.display()));
         match k.as_str() {

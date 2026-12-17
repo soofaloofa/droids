@@ -199,3 +199,58 @@ pub fn set_paused(ctx: &Ctx, name: &str, pause: bool) -> Result<()> {
     }
     Ok(())
 }
+
+// ---- edit droid files ------------------------------------------------------------------
+
+/// The files that define a droid. A closed set: callers never supply a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DroidFile {
+    Persona,
+    Memory,
+    Standing,
+    Config,
+}
+
+impl DroidFile {
+    pub fn parse(s: &str) -> Option<DroidFile> {
+        Some(match s {
+            "persona" => DroidFile::Persona,
+            "memory" => DroidFile::Memory,
+            "standing" => DroidFile::Standing,
+            "config" => DroidFile::Config,
+            _ => return None,
+        })
+    }
+
+    pub fn file_name(self) -> &'static str {
+        match self {
+            DroidFile::Persona => "persona.md",
+            DroidFile::Memory => "memory.md",
+            DroidFile::Standing => "standing.md",
+            DroidFile::Config => "droid.toml",
+        }
+    }
+}
+
+/// Replace one of a droid's files. `base` is the content the editor started from: if the file
+/// has changed since (the droid edits its own memory!), nothing is written. `droid.toml` is
+/// validated first, so a bad edit can never make the daemon skip the droid. The write is
+/// atomic (temp file + rename).
+pub fn save_droid_file(ctx: &Ctx, name: &str, which: DroidFile, content: &str, base: &str) -> Result<()> {
+    let cfg = config::load(ctx, name, false)?;
+    let path = cfg.dir.join(which.file_name());
+    let current = fs::read_to_string(&path).unwrap_or_default();
+    if current != base {
+        return die(format!("{} changed: it was edited since you opened it; reload and retry", which.file_name()));
+    }
+    if which == DroidFile::Config {
+        config::parse_config(name, cfg.dir.clone(), content, false)?;
+    }
+    let tmp = cfg.dir.join(format!(".{}.tmp{}", which.file_name(), std::process::id()));
+    fs::write(&tmp, content)?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
