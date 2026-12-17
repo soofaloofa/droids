@@ -409,3 +409,81 @@ fn bind_policy() {
     }
     assert!(resolve_bind("0.0.0.0", 1, true).is_ok());
 }
+
+// ---- editing a droid's files -------------------------------------------------------------
+
+fn save(s: &Server, file: &str, content: &str, base: &str) -> Resp {
+    post(s, "/api/droid/save", json!({"droid": "b1", "file": file, "content": content, "base": base}))
+}
+
+#[test]
+fn save_files_roundtrip_and_conflict() {
+    let h = Home::new();
+    let s = server(&h);
+    let dir = h.ctx.droid_dir("b1");
+    for (file, name) in [("persona", "persona.md"), ("memory", "memory.md"), ("standing", "standing.md")] {
+        let old = std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let r = save(&s, file, "new text\n", &old);
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "new text\n");
+        // the editor's base is now stale: the old base must be rejected and nothing written
+        let r = save(&s, file, "clobber", &old);
+        assert_eq!(r.status, 409, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "new text\n");
+    }
+    // visible through the read API
+    assert_eq!(j(&get(&s, "/api/droid/b1"))["persona"], "new text\n");
+    // no temp files left behind
+    let stray: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(stray.is_empty());
+}
+
+#[test]
+fn save_config_validates_before_writing() {
+    let h = Home::new();
+    let s = server(&h);
+    let f = h.ctx.droid_dir("b1").join("droid.toml");
+    let old = std::fs::read_to_string(&f).unwrap();
+    for bad in ["model = [", "permission_mode = \"yolo\"", "max_budget_usd = \"lots\"", "active_hours = \"nope\""] {
+        let r = save(&s, "config", bad, &old);
+        assert_eq!(r.status, 400, "{bad}: {}", String::from_utf8_lossy(&r.body));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), old, "bad config must not be written");
+    }
+    let good = "model = \"sonnet\"\n";
+    assert_eq!(save(&s, "config", good, &old).status, 200);
+    assert_eq!(droids::config::load(&h.ctx, "b1", false).unwrap().model, "sonnet");
+}
+
+#[test]
+fn save_rejects_bad_requests() {
+    let h = Home::new();
+    let s = server(&h);
+    assert_eq!(
+        post(&s, "/api/droid/save", json!({"droid": "b1", "file": "../x", "content": "", "base": ""})).status,
+        400
+    );
+    assert_eq!(post(&s, "/api/droid/save", json!({"droid": "b1", "file": "persona", "content": ""})).status, 400);
+    assert_eq!(
+        post(&s, "/api/droid/save", json!({"droid": "../etc", "file": "persona", "content": "", "base": ""})).status,
+        400
+    );
+    assert_eq!(
+        post(&s, "/api/droid/save", json!({"droid": "nope", "file": "persona", "content": "", "base": ""})).status,
+        400
+    );
+    // needs the token like every other write
+    let r = s.handle(&Req {
+        method: "POST".into(),
+        target: "/api/droid/save".into(),
+        host: Some(format!("127.0.0.1:{PORT}")),
+        origin: Some(format!("http://127.0.0.1:{PORT}")),
+        content_type: Some("application/json".into()),
+        body: b"{}".to_vec(),
+        ..Default::default()
+    });
+    assert_eq!(r.status, 403);
+}

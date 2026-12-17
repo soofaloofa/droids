@@ -186,3 +186,5 @@ tr.click{cursor:pointer}tr.click:hover td{background:var(--bg2)}
 @media(max-width:720px){#app{grid-template-columns:1fr}#sidebar{display:none}.page{padding:18px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 .scroll>*{flex:none}
+textarea.edit{width:100%;min-height:320px;resize:vertical;box-sizing:border-box;font:12px/1.5 var(--mono);background:var(--bg2);color:var(--fg);border:1px solid var(--bg3);border-radius:var(--r);padding:10px}
+.seg button[disabled]{opacity:.45;cursor:default}
