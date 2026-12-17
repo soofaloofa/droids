@@ -1,0 +1,6 @@
+{"t":2.5,"marker":"same-page-no-reload","live":"● live","tail_lines":11,"last":"working step 5 of 12"}
+{"t":5,"marker":"same-page-no-reload","live":"● live","tail_lines":14,"last":"working step 8 of 12"}
+{"t":7.5,"marker":"same-page-no-reload","live":"● live","tail_lines":16,"last":"working step 10 of 12"}
+{"t":10,"marker":"same-page-no-reload","live":"● live","tail_lines":18,"last":"working step 12 of 12"}
+{"t":12.5,"marker":"same-page-no-reload","live":"","tail_lines":19,"last":"✔ 12 turns · $0.120 · 0s"}
+{"t":15,"marker":"same-page-no-reload","live":"","tail_lines":19,"last":"✔ 12 turns · $0.120 · 0s"}

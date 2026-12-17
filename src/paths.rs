@@ -55,9 +55,7 @@ impl Ctx {
             Some(h) => expand_tilde(&h),
             None => user_home().join(".droids"),
         };
-        let exe = env::current_exe()
-            .and_then(|p| p.canonicalize())
-            .unwrap_or_else(|_| PathBuf::from("droid"));
+        let exe = env::current_exe().and_then(|p| p.canonicalize()).unwrap_or_else(|_| PathBuf::from("droid"));
         Ctx {
             home,
             exe,
@@ -131,9 +129,7 @@ impl Ctx {
 
     /// Find an executable on this context's PATH.
     pub fn which(&self, prog: &str) -> Option<PathBuf> {
-        env::split_paths(&self.path)
-            .map(|d| d.join(prog))
-            .find(|p| is_executable(p))
+        env::split_paths(&self.path).map(|d| d.join(prog)).find(|p| is_executable(p))
     }
 }
 
@@ -142,10 +138,7 @@ fn is_executable(p: &Path) -> bool {
 }
 
 pub fn user_home() -> PathBuf {
-    env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
+    env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
 pub fn expand_tilde(s: &str) -> PathBuf {

@@ -11,8 +11,7 @@ use regex::Regex;
 
 use crate::paths::{Ctx, expand_tilde};
 
-pub const PERMISSION_MODES: [&str; 6] =
-    ["auto", "acceptEdits", "dontAsk", "bypassPermissions", "manual", "plan"];
+pub const PERMISSION_MODES: [&str; 6] = ["auto", "acceptEdits", "dontAsk", "bypassPermissions", "manual", "plan"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigError(pub String);
@@ -31,8 +30,7 @@ fn err<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
 
 // ---- durations and times ----------------------------------------------------
 
-static DUR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*(\d+(?:\.\d+)?)\s*([smhdw]?)\s*$").unwrap());
+static DUR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(\d+(?:\.\d+)?)\s*([smhdw]?)\s*$").unwrap());
 
 /// "30s", "5m", "2h", "1d", "1w", or a bare number of seconds. Empty means 0.
 pub fn parse_duration(s: &str) -> Result<i64, ConfigError> {
@@ -124,11 +122,7 @@ pub fn in_active_hours(spec: &str, now: NaiveTime) -> bool {
     let Some((start, end)) = hours(spec) else {
         return true;
     };
-    if start <= end {
-        start <= now && now < end
-    } else {
-        now >= start || now < end
-    }
+    if start <= end { start <= now && now < end } else { now >= start || now < end }
 }
 
 pub fn in_active_hours_now(spec: &str) -> bool {
@@ -205,11 +199,7 @@ impl DroidConfig {
     }
 
     pub fn cwd(&self) -> PathBuf {
-        if self.workspace.is_empty() {
-            self.dir.join("workspace")
-        } else {
-            expand_tilde(&self.workspace)
-        }
+        if self.workspace.is_empty() { self.dir.join("workspace") } else { expand_tilde(&self.workspace) }
     }
 
     fn read(&self, fname: &str) -> String {
@@ -251,15 +241,11 @@ fn type_name(v: &toml::Value) -> &'static str {
 
 fn read_toml(f: &Path) -> Result<toml::Table, ConfigError> {
     let text = fs::read_to_string(f).map_err(|e| ConfigError(format!("{}: {e}", f.display())))?;
-    text.parse::<toml::Table>()
-        .map_err(|e| ConfigError(format!("{}: {}", f.display(), e.message())))
+    text.parse::<toml::Table>().map_err(|e| ConfigError(format!("{}: {}", f.display(), e.message())))
 }
 
 fn strings(v: &toml::Value) -> Option<Vec<String>> {
-    v.as_array()?
-        .iter()
-        .map(|x| x.as_str().map(str::to_string))
-        .collect()
+    v.as_array()?.iter().map(|x| x.as_str().map(str::to_string)).collect()
 }
 
 pub fn load(ctx: &Ctx, name: &str, warn: bool) -> Result<DroidConfig, ConfigError> {
@@ -271,9 +257,8 @@ pub fn load(ctx: &Ctx, name: &str, warn: bool) -> Result<DroidConfig, ConfigErro
     let raw = read_toml(&f)?;
     let mut cfg = DroidConfig::new(name, dir);
     for (k, v) in &raw {
-        let wrong = |want: &str| {
-            ConfigError(format!("{}: {k} should be {want}, got {v} ({})", f.display(), type_name(v)))
-        };
+        let wrong =
+            |want: &str| ConfigError(format!("{}: {k} should be {want}, got {v} ({})", f.display(), type_name(v)));
         let s = || v.as_str().map(str::to_string).ok_or_else(|| wrong("str"));
         let num = || match v {
             toml::Value::Float(x) => Ok(*x),
@@ -320,11 +305,7 @@ pub fn load(ctx: &Ctx, name: &str, warn: bool) -> Result<DroidConfig, ConfigErro
         }
     }
     if !PERMISSION_MODES.contains(&cfg.permission_mode.as_str()) {
-        return err(format!(
-            "{}: permission_mode must be one of {}",
-            f.display(),
-            PERMISSION_MODES.join(", ")
-        ));
+        return err(format!("{}: permission_mode must be one of {}", f.display(), PERMISSION_MODES.join(", ")));
     }
     check_hours(&cfg.active_hours)?;
     Ok(cfg)
@@ -368,16 +349,11 @@ pub fn load_global(ctx: &Ctx) -> Result<GlobalConfig, ConfigError> {
         let wrong = |want: &str| ConfigError(format!("{}: {k} should be {want}, got {v}", f.display()));
         match k.as_str() {
             "max_concurrent" => {
-                g.max_concurrent = v
-                    .as_integer()
-                    .filter(|n| *n > 0)
-                    .ok_or_else(|| wrong("a positive int"))? as usize
+                g.max_concurrent = v.as_integer().filter(|n| *n > 0).ok_or_else(|| wrong("a positive int"))? as usize
             }
             "notify" => g.notify = strings(v).ok_or_else(|| wrong("list of str"))?,
             "banner" => g.banner = v.as_bool().ok_or_else(|| wrong("bool"))?,
-            "notify_command" => {
-                g.notify_command = v.as_str().ok_or_else(|| wrong("str"))?.to_string()
-            }
+            "notify_command" => g.notify_command = v.as_str().ok_or_else(|| wrong("str"))?.to_string(),
             "retention" => g.retention = duration_value(v).unwrap_or_else(|| Err(wrong("int")))?,
             _ => {}
         }
@@ -392,8 +368,14 @@ pub fn toml_str(s: &str) -> String {
     toml::Value::String(s.to_string()).to_string()
 }
 
-pub fn default_toml(name: &str, model: &str, permission_mode: &str, workspace: &str,
-                    heartbeat: &str, active_hours: &str) -> String {
+pub fn default_toml(
+    name: &str,
+    model: &str,
+    permission_mode: &str,
+    workspace: &str,
+    heartbeat: &str,
+    active_hours: &str,
+) -> String {
     DEFAULT_TOML
         .replace("{name}", name)
         .replace("\"{model}\"", &toml_str(model))

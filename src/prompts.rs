@@ -277,18 +277,16 @@ pub fn heartbeat_prompt(conn: &Connection, cfg: &DroidConfig, task: &Task) -> Re
         }
     }
 
-    lines.extend(
-        [
-            String::new(),
-            "## What to do".into(),
-            "- Quick checks are fine here (a command or two, a file, a PR or CI status).".into(),
-            format!("- Anything substantial: queue it with `droid give {name} \"...\"` (or `--goal`)"),
-            "  instead of doing it now. Don't duplicate work that's already queued.".into(),
-            "- Follow up on failed or stalled work if it's worth it.".into(),
-            "- `droid note` anything worth knowing next time; update memory.md for durable facts.".into(),
-            format!("- If you took no action, reply with exactly `{HEARTBEAT_OK}` and nothing else."),
-            "  Otherwise reply with one or two lines on what you did (e.g. which tasks you queued).".into(),
-        ],
-    );
+    lines.extend([
+        String::new(),
+        "## What to do".into(),
+        "- Quick checks are fine here (a command or two, a file, a PR or CI status).".into(),
+        format!("- Anything substantial: queue it with `droid give {name} \"...\"` (or `--goal`)"),
+        "  instead of doing it now. Don't duplicate work that's already queued.".into(),
+        "- Follow up on failed or stalled work if it's worth it.".into(),
+        "- `droid note` anything worth knowing next time; update memory.md for durable facts.".into(),
+        format!("- If you took no action, reply with exactly `{HEARTBEAT_OK}` and nothing else."),
+        "  Otherwise reply with one or two lines on what you did (e.g. which tasks you queued).".into(),
+    ]);
     Ok(lines.join("\n") + "\n")
 }

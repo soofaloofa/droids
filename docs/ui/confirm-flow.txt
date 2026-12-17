@@ -1,0 +1,5 @@
+status before: pending
+confirm shown: Cancel #1? Yes, cancel No
+confirm after poll interval: true
+status after: cancelled
+cancel button gone: true

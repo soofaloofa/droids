@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="token" content="08be77b2105d4d7a3f13eaa827c8978c141b202afb4d95ee">
+<title>droids</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header>
+  <a class="brand" href="#/">droids</a>
+  <nav><a href="#/">Overview</a><a href="#/tasks">Tasks</a></nav>
+  <span id="live" class="dim"></span>
+</header>
+<div id="err" hidden=""></div>
+<main id="main"><h1>scout</h1><p><span class="st-idle">idle</span> <button>Pause</button></p><h2>Give a task</h2><form><div class="row"><input placeholder="title" size="40"><label><input type="checkbox"> goal</label><input type="number" step="0.5" min="0" placeholder="budget $" style="width:7rem"><input placeholder="after e.g. 30m" size="12"><button>Give</button></div><textarea rows="3" placeholder="details (optional)"></textarea></form><h2>Tasks</h2><table><tr><th>ID</th><th>Droid</th><th>Kind</th><th>Status</th><th>Iter</th><th>Cost</th><th>Age</th><th>Title</th></tr><tr><td><a href="#/task/7">#7</a></td><td><a href="#/droid/scout">scout</a></td><td>task</td><td><span class="st-pending">pending</span></td><td>0</td><td>$0.00 / $1.50</td><td class="dim">1m 21s ago</td><td>from the ui</td></tr><tr><td><a href="#/task/6">#6</a></td><td><a href="#/droid/scout">scout</a></td><td>task</td><td><span class="st-cancelled">cancelled</span></td><td>0</td><td>$0.00</td><td class="dim">1m 21s ago</td><td>never run</td></tr><tr><td><a href="#/task/2">#2</a></td><td><a href="#/droid/scout">scout</a></td><td>task</td><td><span class="st-pending">pending</span></td><td>0</td><td>$0.00</td><td class="dim">1m 21s ago</td><td>&lt;img src=x onerror=alert(1)&gt;</td></tr><tr><td><a href="#/task/1">#1</a></td><td><a href="#/droid/scout">scout</a></td><td>task</td><td><span class="st-cancelled">cancelled</span></td><td>0</td><td>$0.00</td><td class="dim">15s ago</td><td>survey the repo</td></tr></table><details><summary>Persona</summary><pre># scout
+
+You are scout, a dependable autonomous engineer. You work steadily toward the
+goals you are given, keep a clear record of what you did and why, and prefer
+small verified steps over large speculative ones.
+
+## Style
+- Be concrete. Verify your work (run it, test it, read it back) before calling it done.
+- When something is ambiguous and a wrong guess would be costly, block and ask.
+- Otherwise make a sensible decision, record it in a note, and keep going.
+</pre></details><details><summary>Standing orders</summary><pre># Standing orders
+
+&lt;!--
+Things scout should keep an eye on, checked on every heartbeat. One per line, e.g.
+- Every morning, summarize overnight CI failures in repo X and queue fixes for flaky tests.
+- Watch my open PRs; if review comments arrive, queue a task to address them.
+Add lines with `droid standing scout "..."` or edit this file (`droid edit scout standing`).
+--&gt;
+</pre></details><details><summary>Memory</summary><pre># scout memory
+</pre></details><details><summary>Config (droid.toml)</summary><pre># Runtime config for droid "scout". Edits take effect on the next run.
+
+model = ""              # e.g. "opus", "sonnet"; empty = Claude Code default
+effort = ""                    # low | medium | high | xhigh | max; empty = default
+
+# Droids run unattended, so nobody can answer a permission prompt.
+#   auto              - Claude Code's classifier approves safe actions (recommended)
+#   acceptEdits       - file edits ok; other tools need allowed_tools
+#   dontAsk           - only allowed_tools, everything else denied
+#   bypassPermissions - anything goes (only in a sandbox)
+permission_mode = "auto"
+allowed_tools = []             # e.g. ["Bash(git *)", "Bash(gh *)", "WebFetch"]
+disallowed_tools = []
+add_dirs = []                  # extra directories the droid may touch
+workspace = ""      # working dir; empty = ~/.droids/droids/scout/workspace
+
+max_budget_usd = 5.0           # hard cap per run
+task_budget_usd = 25.0         # cumulative cap per task/goal
+run_timeout = "1h"             # kill a run after this long
+goal_interval = "5m"           # pause between iterations of a goal
+max_iterations = 50            # default iteration cap for goals
+max_errors = 3                 # consecutive failed runs before a task fails
+
+# Heartbeat: a periodic, cheap check-in while the droid is idle. It reviews
+# standing.md and the droid's queue, and queues work for itself when needed.
+heartbeat = ""      # e.g. "30m"; empty = off
+heartbeat_model = ""           # e.g. "haiku" to keep check-ins cheap; empty = model
+heartbeat_budget_usd = 0.5
+active_hours = ""  # e.g. "08:00-20:00" (local); heartbeats only inside it
+
+extra_args = []                # passed straight to `claude`
+
+[env]                          # extra environment variables for the droid
+</pre></details></main>
+<script src="/app.js"></script>
+
+
+</body></html>

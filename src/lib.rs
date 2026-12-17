@@ -4,6 +4,7 @@
 //! session for it, and keeps going until the work is done. A droid's only
 //! integration is the `droid` CLI, which it calls through its normal Bash tool.
 
+pub mod actions;
 pub mod cli;
 pub mod config;
 pub mod daemon;
@@ -14,5 +15,6 @@ pub mod prompts;
 pub mod render;
 pub mod runner;
 pub mod text;
+pub mod ui;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

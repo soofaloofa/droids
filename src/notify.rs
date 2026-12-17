@@ -28,12 +28,8 @@ fn osascript(ctx: &Ctx, title: &str, subtitle: &str, message: &str) -> std::io::
         return Ok(());
     };
     let q = |s: &str| serde_json::Value::String(s.to_string()).to_string();
-    let script = format!(
-        "display notification {} with title {} subtitle {}",
-        q(head(message, 240)),
-        q(title),
-        q(subtitle)
-    );
+    let script =
+        format!("display notification {} with title {} subtitle {}", q(head(message, 240)), q(title), q(subtitle));
     spawn_detached(Command::new(osa).arg("-e").arg(script))
 }
 

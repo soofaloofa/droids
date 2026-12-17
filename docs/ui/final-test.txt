@@ -1,0 +1,13 @@
+     Running unittests src/lib.rs (target/debug/build/droids/daa7fc80cbe87f89/out/droids-daa7fc80cbe87f89)
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+     Running unittests src/main.rs (target/debug/build/droids/3930c594b8cde521/out/droid-3930c594b8cde521)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+     Running tests/heartbeat.rs (target/debug/build/droids/f403a2317291496a/out/heartbeat-f403a2317291496a)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+     Running tests/runner.rs (target/debug/build/droids/c8e9a987e815de22/out/runner-c8e9a987e815de22)
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+     Running tests/ui.rs (target/debug/build/droids/a0fd5fcc2a482da2/out/ui-a0fd5fcc2a482da2)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+     Running tests/ui_e2e.rs (target/debug/build/droids/f42a4bcc89cae5f0/out/ui_e2e-f42a4bcc89cae5f0)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 

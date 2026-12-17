@@ -71,10 +71,8 @@ CREATE TABLE IF NOT EXISTS messages (
 ";
 
 /// Columns added after the first release: (table, column, ddl)
-const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
-    ("tasks", "budget_usd", "REAL"),
-    ("tasks", "retries", "INTEGER NOT NULL DEFAULT 0"),
-];
+const ADDED_COLUMNS: &[(&str, &str, &str)] =
+    &[("tasks", "budget_usd", "REAL"), ("tasks", "retries", "INTEGER NOT NULL DEFAULT 0")];
 
 pub fn connect(ctx: &Ctx) -> Result<Connection> {
     fs::create_dir_all(&ctx.home)?;
@@ -89,8 +87,7 @@ pub fn connect(ctx: &Ctx) -> Result<Connection> {
 fn migrate(conn: &Connection) -> Result<()> {
     for (table, col, ddl) in ADDED_COLUMNS {
         let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-        let cols: Vec<String> =
-            stmt.query_map([], |r| r.get::<_, String>("name"))?.collect::<Result<_, _>>()?;
+        let cols: Vec<String> = stmt.query_map([], |r| r.get::<_, String>("name"))?.collect::<Result<_, _>>()?;
         if !cols.iter().any(|c| c == col) {
             conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ddl}"), [])?;
         }
@@ -270,8 +267,20 @@ pub fn add_task(conn: &Connection, t: &NewTask) -> Result<i64> {
         "INSERT INTO tasks (droid,title,body,kind,priority,not_before,every_s,max_iterations,
                             parent_id,created_by,created_at,updated_at)
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-        params![t.droid, t.title, t.body, t.kind, t.priority, t.not_before, t.every_s,
-                t.max_iterations, t.parent_id, t.created_by, ts, ts],
+        params![
+            t.droid,
+            t.title,
+            t.body,
+            t.kind,
+            t.priority,
+            t.not_before,
+            t.every_s,
+            t.max_iterations,
+            t.parent_id,
+            t.created_by,
+            ts,
+            ts
+        ],
     )?;
     Ok(conn.last_insert_rowid())
 }
@@ -393,9 +402,8 @@ pub fn add_note(conn: &Connection, task_id: i64, author: &str, body: &str) -> Re
 
 /// The last `limit` notes of a task, oldest first.
 pub fn notes(conn: &Connection, task_id: i64, limit: i64) -> Result<Vec<Note>> {
-    let mut stmt = conn.prepare(
-        "SELECT * FROM (SELECT * FROM notes WHERE task_id=? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT * FROM (SELECT * FROM notes WHERE task_id=? ORDER BY id DESC LIMIT ?) ORDER BY id ASC")?;
     let rows = stmt
         .query_map(params![task_id, limit], |r| {
             Ok(Note {
@@ -411,16 +419,12 @@ pub fn notes(conn: &Connection, task_id: i64, limit: i64) -> Result<Vec<Note>> {
 }
 
 pub fn add_message(conn: &Connection, task_id: i64, body: &str) -> Result<()> {
-    conn.execute(
-        "INSERT INTO messages (task_id,body,created_at) VALUES (?,?,?)",
-        params![task_id, body, now()],
-    )?;
+    conn.execute("INSERT INTO messages (task_id,body,created_at) VALUES (?,?,?)", params![task_id, body, now()])?;
     Ok(())
 }
 
 fn messages(conn: &Connection, task_id: i64) -> Result<Vec<Message>> {
-    let mut stmt =
-        conn.prepare("SELECT * FROM messages WHERE task_id=? AND consumed_at IS NULL ORDER BY id")?;
+    let mut stmt = conn.prepare("SELECT * FROM messages WHERE task_id=? AND consumed_at IS NULL ORDER BY id")?;
     let rows = stmt
         .query_map([task_id], |r| {
             Ok(Message {
@@ -467,8 +471,15 @@ pub fn set_run_pid(conn: &Connection, run_id: i64, pid: u32) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn finish_run(conn: &Connection, run_id: i64, status: &str, cost: f64, turns: Option<i64>,
-                  session_id: Option<&str>, summary: &str) -> Result<()> {
+pub fn finish_run(
+    conn: &Connection,
+    run_id: i64,
+    status: &str,
+    cost: f64,
+    turns: Option<i64>,
+    session_id: Option<&str>,
+    summary: &str,
+) -> Result<()> {
     conn.execute(
         "UPDATE runs SET status=?, ended_at=?, cost_usd=?, turns=?, session_id=?, summary=? WHERE id=?",
         params![status, now(), cost, turns, session_id, summary, run_id],

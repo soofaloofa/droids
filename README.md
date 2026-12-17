@@ -70,6 +70,28 @@ droid prune --older 14d          # old heartbeats and run logs (the daemon also 
 droid daemon log                 # tail the scheduler log
 ```
 
+## UI
+
+`droid ui [--port N]` serves a local web UI from the same binary (default
+`http://127.0.0.1:7878`): an overview (`droid status`), a filterable task list
+(`droid ps`), task detail with the run transcript live-tailing while a run is
+active, and a droid page (persona, standing orders, memory, config, history).
+You can give tasks and goals, message a task (answer a block, steer, reopen),
+cancel (with a confirm step) and pause/resume a droid. Editing persona or
+config is not in the UI.
+
+- Reads use a read-only SQLite connection; every action calls the same code as
+  the CLI (`give`, `goal`, `msg`, `cancel`, `pause`/`resume`).
+- It listens on loopback only. A non-loopback `--bind` is refused unless you
+  pass `--allow-remote` (the UI can cancel tasks and message droids, so treat
+  it as privileged).
+- Requests need a loopback `Host` (blocks DNS rebinding); `POST`s also need a
+  matching `Origin` and the per-process token embedded in the page (blocks
+  CSRF). Task titles, notes, results and transcripts are only ever inserted as
+  text, never HTML.
+- No Node or build step: the page is plain HTML and a little JS embedded in the
+  binary.
+
 ## Safety rails
 
 - **Permissions.** The default is `permission_mode = "auto"`: Claude Code's classifier approves safe actions, so nobody needs to be at the keyboard. For a tighter droid, use `dontAsk` plus an explicit `allowed_tools`. Use `bypassPermissions` only in a sandbox.

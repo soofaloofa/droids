@@ -25,11 +25,7 @@ pub fn squash(s: &str) -> String {
 
 /// A float the way a person writes it: `5.0`, `0.25`.
 pub fn num(f: f64) -> String {
-    if f.fract() == 0.0 && f.abs() < 1e15 {
-        format!("{f:.1}")
-    } else {
-        format!("{f}")
-    }
+    if f.fract() == 0.0 && f.abs() < 1e15 { format!("{f:.1}") } else { format!("{f}") }
 }
 
 #[cfg(test)]

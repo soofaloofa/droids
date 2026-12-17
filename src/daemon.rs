@@ -49,8 +49,10 @@ pub fn heartbeat_due(conn: &Connection, cfg: &DroidConfig, now: Option<f64>) -> 
 }
 
 pub fn enqueue_heartbeat(conn: &Connection, droid: &str) -> Result<i64> {
-    db::add_task(conn, &NewTask { kind: "heartbeat".into(), created_by: "runtime".into(),
-                                  ..NewTask::new(droid, "heartbeat") })
+    db::add_task(
+        conn,
+        &NewTask { kind: "heartbeat".into(), created_by: "runtime".into(), ..NewTask::new(droid, "heartbeat") },
+    )
 }
 
 /// Drop finished heartbeats and run logs older than the retention window.
@@ -61,14 +63,16 @@ pub fn prune(conn: &Connection, retention_s: i64) -> Result<(usize, usize)> {
     let old_hb: Vec<i64> = {
         let mut stmt = conn.prepare(&format!(
             "SELECT id FROM tasks t WHERE kind='heartbeat' AND status IN {FINISHED} AND updated_at<?
-             AND id < (SELECT MAX(id) FROM tasks h WHERE h.droid=t.droid AND h.kind='heartbeat')"))?;
+             AND id < (SELECT MAX(id) FROM tasks h WHERE h.droid=t.droid AND h.kind='heartbeat')"
+        ))?;
         stmt.query_map([cutoff], |r| r.get(0))?.collect::<Result<_, _>>()?
     };
     let logs: Vec<(i64, String)> = {
         let mut stmt = conn.prepare(&format!(
             "SELECT r.id, r.log_path FROM runs r JOIN tasks t ON t.id=r.task_id
              WHERE r.log_path IS NOT NULL AND r.ended_at<? AND
-                   (t.status IN {FINISHED} OR t.kind='heartbeat')"))?;
+                   (t.status IN {FINISHED} OR t.kind='heartbeat')"
+        ))?;
         stmt.query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
     };
     let mut files = 0;
@@ -84,8 +88,7 @@ pub fn prune(conn: &Connection, retention_s: i64) -> Result<(usize, usize)> {
     if !old_hb.is_empty() {
         let q = vec!["?"; old_hb.len()].join(",");
         for (table, col) in [("runs", "task_id"), ("notes", "task_id"), ("messages", "task_id"), ("tasks", "id")] {
-            conn.execute(&format!("DELETE FROM {table} WHERE {col} IN ({q})"),
-                         rusqlite::params_from_iter(&old_hb))?;
+            conn.execute(&format!("DELETE FROM {table} WHERE {col} IN ({q})"), rusqlite::params_from_iter(&old_hb))?;
         }
     }
     Ok((old_hb.len(), files))
@@ -133,10 +136,13 @@ impl Daemon {
                 runner::kill(pid as i32, libc::SIGTERM);
             }
         }
-        let n = self.conn.execute("UPDATE tasks SET status='pending', updated_at=? WHERE status='running'",
-                                  [db::now()])?;
-        self.conn.execute("UPDATE runs SET status='killed', ended_at=?, summary='daemon restarted' \
-                           WHERE status='running'", [db::now()])?;
+        let n =
+            self.conn.execute("UPDATE tasks SET status='pending', updated_at=? WHERE status='running'", [db::now()])?;
+        self.conn.execute(
+            "UPDATE runs SET status='killed', ended_at=?, summary='daemon restarted' \
+                           WHERE status='running'",
+            [db::now()],
+        )?;
         if n > 0 {
             log::info!(target: TARGET, "recovered {n} interrupted task(s)");
         }
@@ -284,13 +290,19 @@ fn run_task(ctx: &Ctx, task: Task, shutdown: &AtomicBool) -> Option<Outcome> {
         Err(e) => {
             log::error!(target: TARGET, "task #{} crashed: {e:#}", task.id);
             let errors = task.errors + 1;
-            let _ = conn.execute("UPDATE runs SET status='error', ended_at=? WHERE task_id=? AND status='running'",
-                                 params![db::now(), task.id]);
-            let _ = db::update_task(&conn, task.id, &Upd {
-                errors: Some(errors),
-                not_before: Some(db::now() + 300.0),
-                ..Upd::status(if errors >= 3 { "failed" } else { "pending" })
-            });
+            let _ = conn.execute(
+                "UPDATE runs SET status='error', ended_at=? WHERE task_id=? AND status='running'",
+                params![db::now(), task.id],
+            );
+            let _ = db::update_task(
+                &conn,
+                task.id,
+                &Upd {
+                    errors: Some(errors),
+                    not_before: Some(db::now() + 300.0),
+                    ..Upd::status(if errors >= 3 { "failed" } else { "pending" })
+                },
+            );
             let _ = db::add_note(&conn, task.id, "runtime", &format!("Runtime error: {e:#}"));
             None
         }
@@ -493,19 +505,15 @@ fn xml(s: &str) -> String {
 }
 
 fn plist(ctx: &Ctx, max_concurrent: Option<usize>) -> String {
-    let args: String = daemon_argv(ctx, max_concurrent)
-        .iter()
-        .map(|a| format!("\t\t<string>{}</string>\n", xml(a)))
-        .collect();
+    let args: String =
+        daemon_argv(ctx, max_concurrent).iter().map(|a| format!("\t\t<string>{}</string>\n", xml(a))).collect();
     let env = [
         ("PATH", ctx.path.to_string_lossy().into_owned()),
         ("DROIDS_HOME", ctx.home.to_string_lossy().into_owned()),
         ("HOME", user_home().to_string_lossy().into_owned()),
     ];
-    let env: String = env
-        .iter()
-        .map(|(k, v)| format!("\t\t<key>{k}</key>\n\t\t<string>{}</string>\n", xml(v)))
-        .collect();
+    let env: String =
+        env.iter().map(|(k, v)| format!("\t\t<key>{k}</key>\n\t\t<string>{}</string>\n", xml(v))).collect();
     let home = xml(&ctx.home.to_string_lossy());
     let log = xml(&ctx.daemon_log().to_string_lossy());
     format!(

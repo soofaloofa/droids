@@ -48,8 +48,15 @@ fn heartbeat_respects_pause_and_active_hours() {
 #[test]
 fn heartbeat_run_uses_cheap_model_fresh_session() {
     let h = Home::new();
-    h.set_mode("plain", &[("heartbeat", "\"30m\""), ("model", "\"opus\""), ("heartbeat_model", "\"haiku\""),
-                          ("heartbeat_budget_usd", "0.25")]);
+    h.set_mode(
+        "plain",
+        &[
+            ("heartbeat", "\"30m\""),
+            ("model", "\"opus\""),
+            ("heartbeat_model", "\"haiku\""),
+            ("heartbeat_budget_usd", "0.25"),
+        ],
+    );
     h.cli(&["standing", "b1", "check", "open", "PRs"]);
     h.cli(&["give", "b1", "blocked thing"]);
     let conn = h.conn();

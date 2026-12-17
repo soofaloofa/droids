@@ -121,10 +121,8 @@ impl Home {
             .iter()
             .map(|f| {
                 let raw = fs::read(f).unwrap();
-                let mut parts: Vec<String> = raw
-                    .split(|b| *b == 0)
-                    .map(|p| String::from_utf8_lossy(p).into_owned())
-                    .collect();
+                let mut parts: Vec<String> =
+                    raw.split(|b| *b == 0).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
                 parts.pop(); // trailing terminator
                 let task = parts.remove(0);
                 Call { task, args: parts }

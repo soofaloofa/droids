@@ -28,10 +28,8 @@ const TARGET: &str = "droids.runner";
 
 pub const DROID_TOOL: &str = "Bash(droid *)";
 /// Environment set by a parent Claude Code session that would confuse a child.
-const STRIP_ENV: &[&str] = &[
-    "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "DROID_TASK_ID",
-    "DROID_RUN_ID", "DROID_ACTOR",
-];
+const STRIP_ENV: &[&str] =
+    &["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "DROID_TASK_ID", "DROID_RUN_ID", "DROID_ACTOR"];
 // Matched only against claude's own stderr / API error text, never the droid's prose.
 static RATE_LIMITED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -87,17 +85,30 @@ pub fn run_budget(cfg: &DroidConfig, task: Option<&Task>, heartbeat: bool) -> f6
     budget
 }
 
-pub fn build_command(ctx: &Ctx, cfg: &DroidConfig, prompt: &str, session_id: Option<&str>,
-                     heartbeat: bool, task: Option<&Task>) -> Vec<String> {
+pub fn build_command(
+    ctx: &Ctx,
+    cfg: &DroidConfig,
+    prompt: &str,
+    session_id: Option<&str>,
+    heartbeat: bool,
+    task: Option<&Task>,
+) -> Vec<String> {
     let claude = ctx.which("claude").map_or("claude".into(), |p| p.to_string_lossy().into_owned());
     let mut allowed = vec![DROID_TOOL.to_string()];
     allowed.extend(cfg.allowed_tools.iter().cloned());
     let mut cmd: Vec<String> = vec![
-        claude, "-p".into(), prompt.into(),
-        "--output-format".into(), "stream-json".into(), "--verbose".into(),
-        "--permission-mode".into(), cfg.permission_mode.clone(),
-        "--append-system-prompt".into(), prompts::system_prompt(cfg, false),
-        "--allowedTools".into(), allowed.join(","),
+        claude,
+        "-p".into(),
+        prompt.into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--permission-mode".into(),
+        cfg.permission_mode.clone(),
+        "--append-system-prompt".into(),
+        prompts::system_prompt(cfg, false),
+        "--allowedTools".into(),
+        allowed.join(","),
     ];
     if let Some(s) = session_id {
         cmd.extend(["--resume".into(), s.into()]);
@@ -124,10 +135,14 @@ pub fn build_command(ctx: &Ctx, cfg: &DroidConfig, prompt: &str, session_id: Opt
     cmd
 }
 
-pub fn build_env(ctx: &Ctx, cfg: &DroidConfig, task_id: Option<i64>, run_id: Option<i64>) -> BTreeMap<OsString, OsString> {
-    let mut env: BTreeMap<OsString, OsString> = std::env::vars_os()
-        .filter(|(k, _)| !STRIP_ENV.iter().any(|s| k == s))
-        .collect();
+pub fn build_env(
+    ctx: &Ctx,
+    cfg: &DroidConfig,
+    task_id: Option<i64>,
+    run_id: Option<i64>,
+) -> BTreeMap<OsString, OsString> {
+    let mut env: BTreeMap<OsString, OsString> =
+        std::env::vars_os().filter(|(k, _)| !STRIP_ENV.iter().any(|s| k == s)).collect();
     let mut path = ctx.bin_dir().into_os_string();
     path.push(":");
     path.push(&ctx.path);
@@ -184,8 +199,12 @@ pub fn execute(ctx: &Ctx, conn: &Connection, task: &Task, shutdown: &AtomicBool)
 
 fn pause(ctx: &Ctx, conn: &Connection, task: &Task, reason: &str) -> Result<()> {
     db::update_task(conn, task.id, &Upd { result: Some(Some(reason.into())), ..Upd::status("blocked") })?;
-    db::add_note(conn, task.id, "runtime",
-                 &format!("Paused: {reason}. `droid msg {} ...` extends it and continues.", task.id))?;
+    db::add_note(
+        conn,
+        task.id,
+        "runtime",
+        &format!("Paused: {reason}. `droid msg {} ...` extends it and continues.", task.id),
+    )?;
     notify_task(ctx, task, "blocked", reason);
     Ok(())
 }
@@ -248,8 +267,17 @@ fn read_stream(stdout: impl std::io::Read, mut logf: File, state: &Mutex<Stream>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn(ctx: &Ctx, conn: &Connection, cmd: &[String], prompt: &str, cfg: &DroidConfig, task_id: i64,
-         run_id: i64, log_path: &Path, shutdown: &AtomicBool) -> Result<Outcome> {
+fn spawn(
+    ctx: &Ctx,
+    conn: &Connection,
+    cmd: &[String],
+    prompt: &str,
+    cfg: &DroidConfig,
+    task_id: i64,
+    run_id: i64,
+    log_path: &Path,
+    shutdown: &AtomicBool,
+) -> Result<Outcome> {
     let mut out = Outcome::default();
     let stderr_path = log_path.with_extension("stderr");
     let mut logf = File::create(log_path)?;
@@ -429,10 +457,23 @@ fn notify_task(ctx: &Ctx, task: &Task, event: &str, message: &str) {
 /// The droid may already have settled the task mid-run (`droid done/block/fail/snooze`),
 /// so the task's current status wins over anything inferred from the run, and settled
 /// tasks always go through the same notify / recurring / unread-message handling.
-pub fn finalize(ctx: &Ctx, conn: &Connection, cfg: &DroidConfig, task_id: i64, run_id: i64,
-                out: &Outcome, resumed: bool) -> Result<()> {
+pub fn finalize(
+    ctx: &Ctx,
+    conn: &Connection,
+    cfg: &DroidConfig,
+    task_id: i64,
+    run_id: i64,
+    out: &Outcome,
+    resumed: bool,
+) -> Result<()> {
     let task = db::get_task(conn, task_id)?;
-    let run_status = if out.ok { "ok" } else if out.killed.is_some() { "killed" } else { "error" };
+    let run_status = if out.ok {
+        "ok"
+    } else if out.killed.is_some() {
+        "killed"
+    } else {
+        "error"
+    };
     let summary = head(if out.ok { &out.result } else { &out.error }, 4000);
     db::finish_run(conn, run_id, run_status, out.cost, out.turns, out.session_id.as_deref(), summary)?;
     let Some(task) = task else {
@@ -448,17 +489,24 @@ pub fn finalize(ctx: &Ctx, conn: &Connection, cfg: &DroidConfig, task_id: i64, r
     }
     // A run interrupted by infrastructure (shutdown, rate limit, network) is redone later
     // without counting it, unless retries keep failing.
-    let transient = out.killed.as_deref() == Some("shutdown")
-        || (out.retry_at.is_some() && task.retries < MAX_TRANSIENT_RETRIES);
+    let transient =
+        out.killed.as_deref() == Some("shutdown") || (out.retry_at.is_some() && task.retries < MAX_TRANSIENT_RETRIES);
 
     if status == "running" && transient {
         upd.status = Some("pending".into());
         if let Some(retry_at) = out.retry_at {
             upd.not_before = Some(retry_at);
             upd.retries = Some(task.retries + 1);
-            db::add_note(conn, task_id, "runtime", &format!(
-                "Run {run_id} hit a transient error ({}); retrying in {}.",
-                head(&out.error, 160), fmt_duration(retry_at - db::now())))?;
+            db::add_note(
+                conn,
+                task_id,
+                "runtime",
+                &format!(
+                    "Run {run_id} hit a transient error ({}); retrying in {}.",
+                    head(&out.error, 160),
+                    fmt_duration(retry_at - db::now())
+                ),
+            )?;
         }
         db::update_task(conn, task_id, &upd)?;
         return Ok(());
@@ -518,8 +566,12 @@ pub fn finalize(ctx: &Ctx, conn: &Connection, cfg: &DroidConfig, task_id: i64, r
         if let Some(reason) = reason {
             status = "blocked".into();
             upd.status = Some(status.clone());
-            db::add_note(conn, task_id, "runtime",
-                         &format!("Paused: {reason}. `droid msg {task_id} ...` extends it and continues."))?;
+            db::add_note(
+                conn,
+                task_id,
+                "runtime",
+                &format!("Paused: {reason}. `droid msg {task_id} ...` extends it and continues."),
+            )?;
             upd.result = Some(Some(reason));
         }
     }
@@ -538,8 +590,10 @@ pub fn finalize(ctx: &Ctx, conn: &Connection, cfg: &DroidConfig, task_id: i64, r
     let result = result.unwrap_or_default();
 
     // --- operator messages that arrived during the run: deliver them in a new run ---
-    let unread: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM messages WHERE task_id=? AND consumed_at IS NULL", [task_id], |r| r.get(0))?;
+    let unread: i64 =
+        conn.query_row("SELECT COUNT(*) FROM messages WHERE task_id=? AND consumed_at IS NULL", [task_id], |r| {
+            r.get(0)
+        })?;
     if unread > 0 && (status == "done" || status == "blocked") && kind != "heartbeat" {
         db::add_note(conn, task_id, "runtime", &format!("Reopened ({status}) to read a new operator message."))?;
         upd.status = Some("pending".into());

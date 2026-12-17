@@ -13,22 +13,20 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::Result;
-use chrono::Local;
 use clap::builder::PossibleValuesParser;
 use clap::{Args, Parser, Subcommand};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
+use crate::actions;
 use crate::config::{self, ConfigError, PERMISSION_MODES, fmt_duration};
 use crate::daemon;
-use crate::db::{self, NewTask, Run, Task, Upd};
+use crate::db::{self, Run, Task, Upd};
 use crate::paths::{Ctx, expand_tilde, valid_name};
 use crate::prompts;
 use crate::render::{self, PAL};
 use crate::runner;
 use crate::text::{head, num, squash};
-
-const FINISHED: [&str; 3] = ["done", "failed", "cancelled"];
 
 #[derive(Debug)]
 pub struct CliError(pub String);
@@ -350,6 +348,17 @@ enum Cmd {
     Status,
     /// check the install
     Doctor,
+    /// serve the web UI (loopback only by default)
+    Ui {
+        #[arg(long, default_value_t = 7878)]
+        port: u16,
+        /// address to bind (must be loopback unless --allow-remote)
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        /// allow binding a non-loopback address (the UI can cancel tasks and message droids)
+        #[arg(long)]
+        allow_remote: bool,
+    },
     /// delete old heartbeats and run logs
     Prune {
         /// age, default: retention from ~/.droids/config.toml
@@ -450,8 +459,18 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
             if daemon::running_pid(ctx).is_none() {
                 return die("the daemon isn't running: `droid daemon start`");
             }
-            let opts = TaskOpts { droid, title, body, after: None, at: None, every: None, priority: 100,
-                                  max_iterations: None, budget, wait: false };
+            let opts = TaskOpts {
+                droid,
+                title,
+                body,
+                after: None,
+                at: None,
+                every: None,
+                priority: 100,
+                max_iterations: None,
+                budget,
+                wait: false,
+            };
             cmd_give(ctx, &opts, false, true)
         }
         Cmd::Tasks { droid, all, status, heartbeats, limit } => cmd_tasks(ctx, droid, all, status, heartbeats, limit),
@@ -461,6 +480,7 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
         Cmd::Logs { target, follow, all_runs, run, full } => cmd_logs(ctx, &target, follow, all_runs, run, full),
         Cmd::Status => cmd_status(ctx),
         Cmd::Doctor => cmd_doctor(ctx),
+        Cmd::Ui { port, bind, allow_remote } => crate::ui::serve(ctx, &bind, port, allow_remote),
         Cmd::Prune { older } => cmd_prune(ctx, older),
         Cmd::Daemon { action, max_concurrent, verbose } => cmd_daemon(ctx, &action, max_concurrent, verbose),
         Cmd::Note { text, r } => report(ctx, r.task, None, "", false, Some(text), Upd::default()),
@@ -479,9 +499,17 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
 // ---- droids --------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn cmd_new(ctx: &Ctx, name: &str, persona: Option<String>, model: Option<String>, permission_mode: &str,
-           workspace: Option<String>, heartbeat: Option<String>, active_hours: Option<String>,
-           standing: Vec<String>) -> Result<i32> {
+fn cmd_new(
+    ctx: &Ctx,
+    name: &str,
+    persona: Option<String>,
+    model: Option<String>,
+    permission_mode: &str,
+    workspace: Option<String>,
+    heartbeat: Option<String>,
+    active_hours: Option<String>,
+    standing: Vec<String>,
+) -> Result<i32> {
     if !valid_name(name) {
         return die("droid names are lowercase letters, digits, - and _ (max 32), starting with a letter");
     }
@@ -500,8 +528,8 @@ fn cmd_new(ctx: &Ctx, name: &str, persona: Option<String>, model: Option<String>
         Some(w) if !w.is_empty() => absolute(&expand_tilde(w)).to_string_lossy().into_owned(),
         _ => String::new(),
     };
-    let toml = config::default_toml(name, model.as_deref().unwrap_or(""), permission_mode, &ws, &heartbeat,
-                                    &active_hours);
+    let toml =
+        config::default_toml(name, model.as_deref().unwrap_or(""), permission_mode, &ws, &heartbeat, &active_hours);
     fs::write(d.join("droid.toml"), toml)?;
     let persona = match persona.as_deref() {
         Some(p) => {
@@ -539,8 +567,8 @@ fn droid_line(ctx: &Ctx, conn: &Connection, n: &str) -> Result<String> {
         Err(e) => return Ok(format!("{n:<14} {}config error{}: {e}", PAL.red, PAL.reset)),
     };
     let counts: HashMap<String, i64> = {
-        let mut stmt = conn.prepare(
-            "SELECT status, COUNT(*) FROM tasks WHERE droid=? AND kind!='heartbeat' GROUP BY status")?;
+        let mut stmt =
+            conn.prepare("SELECT status, COUNT(*) FROM tasks WHERE droid=? AND kind!='heartbeat' GROUP BY status")?;
         stmt.query_map([n], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
     };
     let running: Option<(i64, String)> = conn
@@ -561,8 +589,8 @@ fn droid_line(ctx: &Ctx, conn: &Connection, n: &str) -> Result<String> {
     let q = if q.is_empty() { "-".to_string() } else { q.join(", ") };
     let mut hb = "-".to_string();
     if cfg.heartbeat != 0 {
-        let last: Option<f64> = conn.query_row(
-            "SELECT MAX(created_at) FROM tasks WHERE droid=? AND kind='heartbeat'", [n], |r| r.get(0))?;
+        let last: Option<f64> =
+            conn.query_row("SELECT MAX(created_at) FROM tasks WHERE droid=? AND kind='heartbeat'", [n], |r| r.get(0))?;
         let nxt = last.unwrap_or(0.0) + cfg.heartbeat as f64;
         hb = format!("♥ {}", fmt_duration(cfg.heartbeat as f64));
         if !config::in_active_hours_now(&cfg.active_hours) {
@@ -599,16 +627,24 @@ fn cmd_show(ctx: &Ctx, name: &str) -> Result<i32> {
     let cfg = config::load(ctx, name, true)?;
     let conn = db::connect(ctx)?;
     let spent = sum_cost(&conn, "SELECT COALESCE(SUM(cost_usd),0) FROM runs WHERE droid=?", [&cfg.name])?;
-    let day = sum_cost(&conn, "SELECT COALESCE(SUM(cost_usd),0) FROM runs WHERE droid=? AND started_at>?",
-                       params![cfg.name, db::now() - 86400.0])?;
+    let day = sum_cost(
+        &conn,
+        "SELECT COALESCE(SUM(cost_usd),0) FROM runs WHERE droid=? AND started_at>?",
+        params![cfg.name, db::now() - 86400.0],
+    )?;
     let (b, d, r) = (PAL.bold, PAL.dim, PAL.reset);
     let paused = if cfg.paused() { format!("  {}paused{r}", PAL.yellow) } else { String::new() };
     println!("{b}{}{r}  {d}{}{r}{paused}", cfg.name, cfg.dir.display());
-    println!("  model={} permissions={} budget=${}/run ${}/task  spent ${day:.2} today, ${spent:.2} total",
-             if cfg.model.is_empty() { "default" } else { &cfg.model }, cfg.permission_mode,
-             num(cfg.max_budget_usd), num(cfg.task_budget_usd));
+    println!(
+        "  model={} permissions={} budget=${}/run ${}/task  spent ${day:.2} today, ${spent:.2} total",
+        if cfg.model.is_empty() { "default" } else { &cfg.model },
+        cfg.permission_mode,
+        num(cfg.max_budget_usd),
+        num(cfg.task_budget_usd)
+    );
     if cfg.heartbeat != 0 {
-        let with = if cfg.heartbeat_model.is_empty() { String::new() } else { format!(" with {}", cfg.heartbeat_model) };
+        let with =
+            if cfg.heartbeat_model.is_empty() { String::new() } else { format!(" with {}", cfg.heartbeat_model) };
         let during = if cfg.active_hours.is_empty() { String::new() } else { format!(" during {}", cfg.active_hours) };
         println!("  heartbeat every {}{with}{during}", fmt_duration(cfg.heartbeat as f64));
     }
@@ -687,15 +723,10 @@ fn cmd_rm(ctx: &Ctx, name: &str, yes: bool) -> Result<i32> {
 
 fn cmd_pause(ctx: &Ctx, names: &[String], pause: bool) -> Result<i32> {
     for name in names {
-        let cfg = config::load(ctx, name, false)?;
-        let flag = cfg.dir.join("paused");
+        actions::set_paused(ctx, name, pause)?;
         if pause {
-            fs::write(&flag, "")?;
             println!("{name} paused (a run in progress finishes; nothing new starts)");
         } else {
-            if flag.exists() {
-                fs::remove_file(&flag)?;
-            }
             println!("{name} resumed");
         }
     }
@@ -721,8 +752,13 @@ fn cmd_standing(ctx: &Ctx, name: &str, order: &[String]) -> Result<i32> {
         }
     }
     if cfg.heartbeat == 0 {
-        println!("{}heartbeat is off for {n}, so standing orders are only context for its tasks. \
-                  Set heartbeat = \"30m\" via `droid edit {n} config`.{}", PAL.dim, PAL.reset, n = cfg.name);
+        println!(
+            "{}heartbeat is off for {n}, so standing orders are only context for its tasks. \
+                  Set heartbeat = \"30m\" via `droid edit {n} config`.{}",
+            PAL.dim,
+            PAL.reset,
+            n = cfg.name
+        );
     }
     Ok(0)
 }
@@ -731,8 +767,11 @@ fn cmd_heartbeat(ctx: &Ctx, name: &str, wait: bool) -> Result<i32> {
     let cfg = config::load(ctx, name, false)?;
     let conn = db::connect(ctx)?;
     let open: Option<i64> = conn
-        .query_row("SELECT id FROM tasks WHERE droid=? AND kind='heartbeat' AND status IN ('pending','running')",
-                   [&cfg.name], |r| r.get(0))
+        .query_row(
+            "SELECT id FROM tasks WHERE droid=? AND kind='heartbeat' AND status IN ('pending','running')",
+            [&cfg.name],
+            |r| r.get(0),
+        )
         .optional()?;
     let tid = match open {
         Some(id) => id,
@@ -749,50 +788,33 @@ fn cmd_heartbeat(ctx: &Ctx, name: &str, wait: bool) -> Result<i32> {
 // ---- tasks ---------------------------------------------------------------------------
 
 fn cmd_give(ctx: &Ctx, o: &TaskOpts, goal: bool, quiet: bool) -> Result<i32> {
-    let cfg = config::load(ctx, &o.droid, false)?;
-    let conn = db::connect(ctx)?;
-    let kind = if goal { "goal" } else { "task" };
+    config::load(ctx, &o.droid, false)?;
     let body = read_body(o.body.as_deref(), true)?;
-    if o.after.is_some() && o.at.is_some() {
-        return die("use --after or --at, not both");
-    }
-    let mut start = db::now();
-    if let Some(after) = &o.after {
-        start += config::parse_duration(after)? as f64;
-    } else if let Some(at) = &o.at {
-        start = config::parse_at(at, Local::now())?;
-    }
-    let every = match &o.every {
-        Some(e) => Some(config::parse_duration(e)?).filter(|e| *e != 0),
-        None => None,
-    };
-    let max_it = o.max_iterations.filter(|m| *m != 0).or(goal.then_some(cfg.max_iterations));
-    let me = me(ctx);
-    let parent = match &ctx.task_id {
-        Some(t) if me != "operator" => t.parse::<i64>().ok(),
-        _ => None,
-    };
-    let tid = db::add_task(&conn, &NewTask {
-        body,
-        kind: kind.into(),
-        priority: o.priority,
-        not_before: start,
-        every_s: every,
-        max_iterations: max_it,
-        parent_id: parent,
-        created_by: me,
-        ..NewTask::new(&o.droid, &o.title)
-    })?;
-    if let Some(b) = o.budget {
-        db::update_task(&conn, tid, &Upd { budget_usd: Some(Some(b)), ..Default::default() })?;
-    }
+    let g = actions::give(
+        ctx,
+        &actions::GiveOpts {
+            droid: o.droid.clone(),
+            title: o.title.clone(),
+            body,
+            after: o.after.clone(),
+            at: o.at.clone(),
+            every: o.every.clone(),
+            priority: o.priority,
+            max_iterations: o.max_iterations,
+            budget: o.budget,
+        },
+        goal,
+    )?;
+    let tid = g.id;
+    let conn = db::connect(ctx)?;
     if quiet {
         return wait_quiet(&conn, tid);
     }
-    let when = if start > db::now() + 1.0 { format!(", starts {}", ago(start)) } else { String::new() };
-    let rep = every.map_or(String::new(), |e| format!(", every {}", fmt_duration(e as f64)));
+    let kind = if goal { "goal" } else { "task" };
+    let when = if g.start > db::now() + 1.0 { format!(", starts {}", ago(g.start)) } else { String::new() };
+    let rep = g.every.map_or(String::new(), |e| format!(", every {}", fmt_duration(e as f64)));
     println!("#{tid} {kind} for {}{when}{rep}: {}", o.droid, o.title);
-    if cfg.paused() {
+    if g.droid_paused {
         println!("  {}{} is paused{}: `droid resume {}`", PAL.yellow, o.droid, PAL.reset, o.droid);
     }
     daemon_hint(ctx);
@@ -833,8 +855,14 @@ fn wait_quiet(conn: &Connection, tid: i64) -> Result<i32> {
     Ok(1)
 }
 
-fn cmd_tasks(ctx: &Ctx, droid: Option<String>, all: bool, status: Option<String>, heartbeats: bool,
-             limit: i64) -> Result<i32> {
+fn cmd_tasks(
+    ctx: &Ctx,
+    droid: Option<String>,
+    all: bool,
+    status: Option<String>,
+    heartbeats: bool,
+    limit: i64,
+) -> Result<i32> {
     let conn = db::connect(ctx)?;
     let mut clauses: Vec<String> = vec![];
     let mut vals: Vec<Value> = vec![];
@@ -863,8 +891,10 @@ fn cmd_tasks(ctx: &Ctx, droid: Option<String>, all: bool, status: Option<String>
         println!("no tasks{}", if all { "" } else { " (--all includes finished ones)" });
         return Ok(0);
     }
-    println!("{}{:<6}{:<13}{:<6}{:<10}{:<7}{:<8}{:<13}TITLE{}", PAL.dim, "ID", "DROID", "KIND", "STATUS", "ITER",
-             "COST", "WHEN", PAL.reset);
+    println!(
+        "{}{:<6}{:<13}{:<6}{:<10}{:<7}{:<8}{:<13}TITLE{}",
+        PAL.dim, "ID", "DROID", "KIND", "STATUS", "ITER", "COST", "WHEN", PAL.reset
+    );
     let now = db::now();
     for t in rows.iter().rev() {
         let st = t.status.as_str();
@@ -889,8 +919,14 @@ fn cmd_tasks(ctx: &Ctx, droid: Option<String>, all: bool, status: Option<String>
             _ => t.iterations.to_string(),
         };
         let cost = format!("{:.2}", t.cost_usd);
-        println!("{:<6}{:<13}{:<6}{} {it:<7}${cost:<7}{when:<13}{}", format!("#{}", t.id), t.droid, kind,
-                 status_col(st), head(&t.title, 70));
+        println!(
+            "{:<6}{:<13}{:<6}{} {it:<7}${cost:<7}{when:<13}{}",
+            format!("#{}", t.id),
+            t.droid,
+            kind,
+            status_col(st),
+            head(&t.title, 70)
+        );
     }
     Ok(0)
 }
@@ -959,8 +995,15 @@ fn cmd_task_show(ctx: &Ctx, id: i64) -> Result<i32> {
         for run in &rs[rs.len().saturating_sub(10)..] {
             let dur = run.ended_at.unwrap_or_else(db::now) - run.started_at;
             let summary = squash(run.summary.as_deref().unwrap_or(""));
-            println!("  run {:<5} it {:<3} {:<7} {:>4} ${:.3}  {d}{}{r}", run.id, run.iteration, run.status,
-                     fmt_duration(dur), run.cost_usd, head(&summary, 90));
+            println!(
+                "  run {:<5} it {:<3} {:<7} {:>4} ${:.3}  {d}{}{r}",
+                run.id,
+                run.iteration,
+                run.status,
+                fmt_duration(dur),
+                run.cost_usd,
+                head(&summary, 90)
+            );
         }
     }
     if let Some(res) = t.result.as_deref().filter(|r| !r.is_empty()) {
@@ -971,59 +1014,42 @@ fn cmd_task_show(ctx: &Ctx, id: i64) -> Result<i32> {
 
 /// Operator -> task. Reopens finished/blocked tasks so the droid acts on it.
 fn cmd_msg(ctx: &Ctx, id: i64, text: &[String], no_wake: bool) -> Result<i32> {
-    let conn = db::connect(ctx)?;
-    let t = task_or_die(&conn, id)?;
     let body = read_body(Some(&text.join(" ")), false)?;
-    if body.trim().is_empty() {
-        return die("empty message");
-    }
-    db::add_message(&conn, t.id, &body)?;
-    if t.status != "running" && !no_wake {
-        let cfg = config::load(ctx, &t.droid, false)?;
-        let mut upd = Upd { not_before: Some(0.0), errors: Some(0), ..Upd::status("pending") };
-        if let Some(m) = t.max_iterations.filter(|m| *m != 0)
-            && t.iterations >= m
-        {
-            upd.max_iterations = Some(Some(t.iterations + cfg.max_iterations));
-        }
-        if t.cost_usd >= runner::task_budget(&cfg, &t) {
-            upd.budget_usd = Some(Some(t.cost_usd + cfg.task_budget_usd));
-        }
-        db::update_task(&conn, t.id, &upd)?;
-    }
-    let state = if t.status == "running" {
-        "it will see this on its next run".to_string()
-    } else if no_wake {
-        "queued for its next run".to_string()
-    } else if t.status != "pending" {
-        format!("reopened from {}", t.status)
-    } else {
-        "woken up".to_string()
+    let m = actions::msg(ctx, id, &body, no_wake)?;
+    let state = match m.state {
+        actions::MsgState::Running => "it will see this on its next run".to_string(),
+        actions::MsgState::Queued => "queued for its next run".to_string(),
+        actions::MsgState::Reopened(from) => format!("reopened from {from}"),
+        actions::MsgState::Woken => "woken up".to_string(),
     };
-    println!("message added to #{} ({}: {state})", t.id, t.droid);
+    println!("message added to #{} ({}: {state})", m.id, m.droid);
     daemon_hint(ctx);
     Ok(0)
 }
 
 fn cmd_cancel(ctx: &Ctx, ids: &[i64]) -> Result<i32> {
-    let conn = db::connect(ctx)?;
     for &tid in ids {
-        let t = task_or_die(&conn, tid)?;
-        if FINISHED.contains(&t.status.as_str()) {
-            println!("#{tid} already {}", t.status);
-            continue;
+        match actions::cancel(ctx, tid, None)? {
+            actions::Cancelled::Already(st) => println!("#{tid} already {st}"),
+            actions::Cancelled::Cancelled { was_running } => {
+                println!("#{tid} cancelled{}", if was_running { " (stopping its run)" } else { "" });
+            }
         }
-        db::update_task(&conn, tid, &Upd::status("cancelled"))?;
-        db::add_note(&conn, tid, &me(ctx), "cancelled")?;
-        println!("#{tid} cancelled{}", if t.status == "running" { " (stopping its run)" } else { "" });
     }
     Ok(0)
 }
 
 // ---- droid-side reporting --------------------------------------------------------------
 
-fn report(ctx: &Ctx, task: Option<i64>, status: Option<&str>, label: &str, result: bool, text: Option<String>,
-          extra: Upd) -> Result<i32> {
+fn report(
+    ctx: &Ctx,
+    task: Option<i64>,
+    status: Option<&str>,
+    label: &str,
+    result: bool,
+    text: Option<String>,
+    extra: Upd,
+) -> Result<i32> {
     let conn = db::connect(ctx)?;
     let tid = current_task(ctx, task)?;
     let t = task_or_die(&conn, tid)?;
@@ -1086,8 +1112,7 @@ fn follow_task(conn: &Connection, tid: i64, full: bool) -> Result<i32> {
     let (b, d, r) = (PAL.bold, PAL.dim, PAL.reset);
     let t = task_or_die(conn, tid)?;
     let rs = db::runs_for(conn, tid)?;
-    let mut seen: std::collections::HashSet<i64> =
-        rs.iter().filter(|r| r.status != "running").map(|r| r.id).collect();
+    let mut seen: std::collections::HashSet<i64> = rs.iter().filter(|r| r.status != "running").map(|r| r.id).collect();
     if let Some(last) = rs.last()
         && t.status != "pending"
         && t.status != "running"
@@ -1166,8 +1191,11 @@ fn cmd_logs(ctx: &Ctx, target: &str, follow: bool, all_runs: bool, run: Option<i
         if follow {
             return follow_droid(&conn, target, full);
         }
-        let mut rs = db::query_runs(&conn, "SELECT * FROM runs WHERE droid=? ORDER BY id DESC LIMIT ?",
-                                    params![target, if all_runs { 20 } else { 1 }])?;
+        let mut rs = db::query_runs(
+            &conn,
+            "SELECT * FROM runs WHERE droid=? ORDER BY id DESC LIMIT ?",
+            params![target, if all_runs { 20 } else { 1 }],
+        )?;
         rs.reverse();
         rs
     };
@@ -1205,8 +1233,15 @@ fn cmd_status(ctx: &Ctx) -> Result<i32> {
         println!("\n{b}needs you{r}");
         for t in &blocked {
             let why = squash(t.result_str());
-            println!("  #{:<4} {:<12} {}\n        {}{}{r}  {d}→ droid msg {} \"...\"{r}", t.id, t.droid,
-                     head(&t.title, 50), PAL.yellow, head(&why, 110), t.id);
+            println!(
+                "  #{:<4} {:<12} {}\n        {}{}{r}  {d}→ droid msg {} \"...\"{r}",
+                t.id,
+                t.droid,
+                head(&t.title, 50),
+                PAL.yellow,
+                head(&why, 110),
+                t.id
+            );
         }
     }
     let recent = db::query_tasks(
@@ -1219,8 +1254,15 @@ fn cmd_status(ctx: &Ctx) -> Result<i32> {
         println!("\n{b}finished (24h){r}");
         for t in &recent {
             let res = squash(t.result_str());
-            println!("  #{:<4} {:<12} {} {:<9} {}  {d}{}{r}", t.id, t.droid, status_col(&t.status), ago(t.updated_at),
-                     head(&t.title, 40), head(&res, 80));
+            println!(
+                "  #{:<4} {:<12} {} {:<9} {}  {d}{}{r}",
+                t.id,
+                t.droid,
+                status_col(&t.status),
+                ago(t.updated_at),
+                head(&t.title, 40),
+                head(&res, 80)
+            );
         }
     }
     if pid.is_none() {
@@ -1236,9 +1278,12 @@ fn cmd_chat(ctx: &Ctx, name: &str, resume: Option<String>, mut claude_args: Vec<
         return die("claude not found on PATH");
     };
     let mut cmd = Command::new(&claude);
-    cmd.arg("--append-system-prompt")
-        .arg(prompts::system_prompt(&cfg, true))
-        .args(["--allowedTools", runner::DROID_TOOL, "-n", &format!("droid:{}", cfg.name)]);
+    cmd.arg("--append-system-prompt").arg(prompts::system_prompt(&cfg, true)).args([
+        "--allowedTools",
+        runner::DROID_TOOL,
+        "-n",
+        &format!("droid:{}", cfg.name),
+    ]);
     if !cfg.model.is_empty() {
         cmd.args(["--model", &cfg.model]);
     }
@@ -1302,11 +1347,20 @@ fn cmd_doctor(ctx: &Ctx) -> Result<i32> {
     check(pid.is_some(), &label, "droid daemon start");
     for n in ctx.list_droids() {
         match config::load(ctx, &n, true) {
-            Ok(cfg) => check(cfg.cwd().exists() || cfg.workspace.is_empty(), &format!("droid {n}"),
-                             &format!("workspace {} does not exist", cfg.cwd().display())),
+            Ok(cfg) => check(
+                cfg.cwd().exists() || cfg.workspace.is_empty(),
+                &format!("droid {n}"),
+                &format!("workspace {} does not exist", cfg.cwd().display()),
+            ),
             Err(e) => check(false, &format!("droid {n}"), &e.0),
         }
     }
+    // informational: the UI is optional, so this never fails the check
+    let ui_note = match std::net::TcpListener::bind(("127.0.0.1", 7878)) {
+        Ok(_) => "ui: `droid ui` will serve on http://127.0.0.1:7878 (port is free)".to_string(),
+        Err(e) => format!("ui: port 7878 is not available ({e}); use `droid ui --port N`"),
+    };
+    println!("{}· {ui_note}{}", PAL.dim, PAL.reset);
     Ok(if ok { 0 } else { 1 })
 }
 

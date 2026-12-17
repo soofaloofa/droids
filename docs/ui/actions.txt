@@ -1,0 +1,24 @@
+== BEFORE
+2|scout|blocked|<img src=x onerror=alert(1)>
+6|scout|pending|never run
+== POST /api/give
+{"droid_paused":false,"id":7}
+== POST /api/msg (answer blocked #2)
+{"id":2,"state":{"reopened_from":"blocked"}}
+== POST /api/cancel #6 (expect pending)
+{"id":6,"result":"cancelled","was_running":false}
+== POST /api/cancel #6 again
+{"id":6,"result":"already","status":"cancelled"}
+== stale expect (#2 is now pending, UI thought blocked)
+{"error":"task #2 changed: it is now pending; reload and retry"}
+== POST without token
+{"error":"bad Origin header"}
+== POST foreign Origin
+{"error":"bad Origin header"}
+== AFTER
+2|scout|pending|<img src=x onerror=alert(1)>
+6|scout|cancelled|never run
+7|scout|pending|from the ui
+msg|2|use main|0
+note|6|operator|cancelled
+new task|7|1.5|operator

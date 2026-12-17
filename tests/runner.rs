@@ -2,11 +2,11 @@
 
 mod common;
 
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::Duration;
-use std::os::unix::process::CommandExt;
 
 use common::{Home, fakebin};
 use droids::config;
@@ -246,8 +246,12 @@ fn snoozing_goal_still_hits_iteration_cap() {
 #[test]
 fn error_text_mentioning_429_is_a_real_failure() {
     let h = Home::new();
-    h.set_mode_with("error", "b1", &[("max_errors", "1")],
-                    &[("FAKE_ERROR", "expected 429 got 500; rate limit tests failed")]);
+    h.set_mode_with(
+        "error",
+        "b1",
+        &[("max_errors", "1")],
+        &[("FAKE_ERROR", "expected 429 got 500; rate limit tests failed")],
+    );
     h.cli(&["give", "b1", "x"]);
     assert_eq!(h.run_once("b1").status, "failed");
 }
@@ -391,13 +395,26 @@ fn views_render_without_errors() {
     h.run_once("b1");
     h.cli(&["goal", "b1", "later", "--after", "1h", "--every", "1d"]);
     for args in [
-        &["list"][..], &["ps", "-a"], &["ps", "--heartbeats"], &["show", "b1"], &["show", "#1"],
-        &["task", "show", "1"], &["logs", "1"], &["logs", "b1", "--all-runs"], &["logs", "1", "-f"],
-        &["status"], &["standing", "b1"], &["doctor"], &["prune", "--older", "1d"], &["daemon"],
+        &["list"][..],
+        &["ps", "-a"],
+        &["ps", "--heartbeats"],
+        &["show", "b1"],
+        &["show", "#1"],
+        &["task", "show", "1"],
+        &["logs", "1"],
+        &["logs", "b1", "--all-runs"],
+        &["logs", "1", "-f"],
+        &["status"],
+        &["standing", "b1"],
+        &["doctor"],
+        &["prune", "--older", "1d"],
+        &["daemon"],
     ] {
         let code = h.cli(args);
-        assert!(code == 0 || (args[0] == "doctor" && code == 1) || (args[0] == "daemon" && code == 3),
-                "{args:?} exited {code}");
+        assert!(
+            code == 0 || (args[0] == "doctor" && code == 1) || (args[0] == "daemon" && code == 3),
+            "{args:?} exited {code}"
+        );
     }
     assert_eq!(h.cli(&["nonsense"]), 2);
     assert_eq!(h.cli(&["give", "nobody", "x"]), 2);

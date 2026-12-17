@@ -41,11 +41,7 @@ fn short(v: &Value, n: usize) -> String {
         other => other.to_string(),
     };
     let s = squash(&s);
-    if s.chars().count() <= n {
-        s
-    } else {
-        format!("{}…", crate::text::head(&s, n - 1))
-    }
+    if s.chars().count() <= n { s } else { format!("{}…", crate::text::head(&s, n - 1)) }
 }
 
 fn tool_summary(name: &str, inp: &Value) -> String {
@@ -81,7 +77,13 @@ fn plain(v: Option<&Value>) -> String {
 }
 
 pub fn render_event(ev: &Value, full: bool) -> Option<String> {
-    let p = &*PAL;
+    render_event_with(ev, full, &PAL)
+}
+
+/// Uncolored palette, for rendering transcripts into HTML/JSON.
+pub const PLAIN: Pal = Pal { dim: "", bold: "", red: "", green: "", cyan: "", yellow: "", reset: "" };
+
+pub fn render_event_with(ev: &Value, full: bool, p: &Pal) -> Option<String> {
     let (dim, bold, reset) = (p.dim, p.bold, p.reset);
     match s(ev, "type") {
         "droids_run" => Some(format!(
@@ -90,11 +92,9 @@ pub fn render_event(ev: &Value, full: bool) -> Option<String> {
             plain(ev.get("task_id")),
             s(ev, "prompt").trim()
         )),
-        "system" if s(ev, "subtype") == "init" => Some(format!(
-            "{dim}session {} · model {}{reset}",
-            plain(ev.get("session_id")),
-            plain(ev.get("model"))
-        )),
+        "system" if s(ev, "subtype") == "init" => {
+            Some(format!("{dim}session {} · model {}{reset}", plain(ev.get("session_id")), plain(ev.get("model"))))
+        }
         "assistant" => {
             let mut out = vec![];
             let empty = vec![];
@@ -104,7 +104,11 @@ pub fn render_event(ev: &Value, full: bool) -> Option<String> {
                     "text" if !s(block, "text").trim().is_empty() => out.push(s(block, "text").trim().to_string()),
                     "tool_use" => {
                         let name = block.get("name").and_then(Value::as_str).unwrap_or("?");
-                        let inp = block.get("input").filter(|i| !i.is_null()).cloned().unwrap_or(Value::Object(Default::default()));
+                        let inp = block
+                            .get("input")
+                            .filter(|i| !i.is_null())
+                            .cloned()
+                            .unwrap_or(Value::Object(Default::default()));
                         out.push(format!("{}→ {}{reset}", p.cyan, tool_summary(name, &inp)));
                     }
                     _ => {}
@@ -139,19 +143,13 @@ pub fn render_event(ev: &Value, full: bool) -> Option<String> {
         }
         "result" => {
             let ok = !truthy(ev.get("is_error")) && s(ev, "subtype") == "success";
-            let mark = if ok {
-                format!("{}✔", p.green)
-            } else {
-                format!("{}✘ {}", p.red, plain(ev.get("subtype")))
-            };
+            let mark =
+                if ok { format!("{}✔", p.green) } else { format!("{}✘ {}", p.red, plain(ev.get("subtype"))) };
             let denials = ev.get("permission_denials").and_then(Value::as_array).map_or(0, Vec::len);
             let extra = if denials > 0 { format!(" · {denials} permission denial(s)") } else { String::new() };
             let cost = ev.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
             let secs = ev.get("duration_ms").and_then(Value::as_f64).unwrap_or(0.0).trunc() / 1000.0;
-            Some(format!(
-                "{mark} {} turns · ${cost:.3} · {secs:.0}s{extra}{reset}",
-                plain(ev.get("num_turns"))
-            ))
+            Some(format!("{mark} {} turns · ${cost:.3} · {secs:.0}s{extra}{reset}", plain(ev.get("num_turns"))))
         }
         _ => None,
     }
