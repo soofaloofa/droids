@@ -181,6 +181,29 @@ impl Server {
                 Some(v) => v,
                 None => return Ok(Resp::err(404, format!("no droid {name:?}"))),
             },
+            ["droid", name, "timeline"] => {
+                let runs = query::parse_query(q)
+                    .iter()
+                    .find(|(k, _)| k == "runs")
+                    .and_then(|(_, v)| v.parse::<i64>().ok())
+                    .unwrap_or(25)
+                    .clamp(1, 200);
+                match query::timeline(&self.ctx, conn, name, runs)? {
+                    Some(v) => v,
+                    None => return Ok(Resp::err(404, format!("no droid {name:?}"))),
+                }
+            }
+            ["run", n, "events"] => {
+                let (mut after, mut max) = (None, query::DEFAULT_TAIL_BYTES);
+                for (k, v) in query::parse_query(q) {
+                    match k.as_str() {
+                        "after" => after = Some(v.parse::<u64>().map_err(|_| CliError("bad after".into()))?),
+                        "max" => max = v.parse::<u64>().map_err(|_| CliError("bad max".into()))?,
+                        _ => {}
+                    }
+                }
+                query::run_events(conn, id(n)?, after, max.clamp(1024, 4 * 1024 * 1024))?
+            }
             ["run", n, "transcript"] => {
                 let mut after = None;
                 let mut max = query::DEFAULT_TAIL_BYTES;
@@ -295,7 +318,7 @@ fn error_resp(e: &anyhow::Error) -> Resp {
 }
 
 /// Run the server until the process is killed.
-pub fn serve(ctx: &Ctx, host: &str, port: u16, allow_remote: bool) -> Result<i32> {
+pub fn serve(ctx: &Ctx, host: &str, port: u16, allow_remote: bool, open: bool) -> Result<i32> {
     let addr = resolve_bind(host, port, allow_remote)?;
     let http =
         tiny_http::Server::http(addr).map_err(|e| CliError(format!("cannot listen on {addr}: {e} (try --port)")))?;
@@ -307,10 +330,18 @@ pub fn serve(ctx: &Ctx, host: &str, port: u16, allow_remote: bool) -> Result<i32
     ctx.actor = Some("operator".into());
     let server = Arc::new(Server::new(ctx, port)?);
     let http = Arc::new(http);
-    println!(
-        "droid ui: http://{}:{port}/  (Ctrl-C to stop)",
+    let url = format!(
+        "http://{}:{port}/",
         if addr.ip().is_loopback() { "127.0.0.1".to_string() } else { addr.ip().to_string() }
     );
+    println!("droid ui: {url}  (Ctrl-C to stop)");
+    if open {
+        // best effort: a missing opener must not stop the server
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        if let Err(e) = std::process::Command::new(opener).arg(&url).spawn() {
+            eprintln!("droid ui: could not run {opener}: {e}");
+        }
+    }
     if allow_remote && !addr.ip().is_loopback() {
         println!("  warning: reachable from the network; anyone who can load the page can act as you");
     }

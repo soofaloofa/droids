@@ -218,6 +218,32 @@ fn droid_json(ctx: &Ctx, conn: Option<&Connection>, name: &str) -> Result<Value>
             })?
             .unwrap_or(0.0);
     }
+    let (mut spend, mut current, mut activity) = (0.0, None::<Value>, vec![0.0f64; 24]);
+    if let Some(conn) = conn {
+        let now = db::now();
+        spend = conn.query_row(
+            "SELECT COALESCE(SUM(cost_usd),0) FROM runs WHERE droid=? AND started_at>?",
+            rusqlite::params![name, now - 86400.0],
+            |r| r.get::<_, f64>(0),
+        )?;
+        current = conn
+            .query_row(
+                "SELECT id,title,kind FROM tasks WHERE droid=? AND kind!='heartbeat' AND status IN ('running','blocked')
+                 ORDER BY (status='blocked') DESC, id DESC LIMIT 1",
+                [name],
+                |r| Ok(json!({"id": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?})),
+            )
+            .optional()?;
+        let mut stmt =
+            conn.prepare("SELECT started_at, ended_at FROM runs WHERE droid=? AND COALESCE(ended_at,?)>?")?;
+        let rows = stmt.query_map(rusqlite::params![name, now, now - 86400.0], |r| {
+            Ok((r.get::<_, f64>(0)?, r.get::<_, Option<f64>>(1)?))
+        })?;
+        for row in rows {
+            let (a, b) = row?;
+            add_activity(&mut activity, now, a, b.unwrap_or(now));
+        }
+    }
     let state = if cfg.paused() {
         "paused"
     } else if running.is_some() {
@@ -234,7 +260,27 @@ fn droid_json(ctx: &Ctx, conn: Option<&Connection>, name: &str) -> Result<Value>
         })
     });
     Ok(json!({"name": name, "state": state, "running": running, "pending": pending,
-              "blocked": blocked, "heartbeat": heartbeat}))
+              "blocked": blocked, "heartbeat": heartbeat, "spend_24h": spend, "current": current,
+              "activity": activity}))
+}
+
+/// Add the run interval `[a, b]` to 24 hourly buckets ending at `now` (bucket 23 = the last hour),
+/// as seconds of run time. Intervals are clipped to the 24h window.
+pub fn add_activity(buckets: &mut [f64], now: f64, a: f64, b: f64) {
+    let n = buckets.len();
+    let w = 3600.0;
+    let start = now - w * n as f64;
+    let (a, b) = (a.max(start), b.min(now));
+    if b <= a {
+        return;
+    }
+    for (i, slot) in buckets.iter_mut().enumerate() {
+        let (lo, hi) = (start + w * i as f64, start + w * (i + 1) as f64);
+        let o = b.min(hi) - a.max(lo);
+        if o > 0.0 {
+            *slot += o;
+        }
+    }
 }
 
 pub fn overview(ctx: &Ctx, conn: Option<&Connection>) -> Result<Value> {
@@ -245,7 +291,16 @@ pub fn overview(ctx: &Ctx, conn: Option<&Connection>) -> Result<Value> {
         droids.push(droid_json(ctx, conn, &n)?);
     }
     let (mut spend, mut needs, mut recent) = (0.0, vec![], vec![]);
+    let mut counts = serde_json::Map::new();
+    for st in STATUSES {
+        counts.insert(st.into(), 0.into());
+    }
     if let Some(conn) = conn {
+        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM tasks WHERE kind!='heartbeat' GROUP BY status")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (st, n) = row?;
+            counts.insert(st, n.into());
+        }
         spend =
             conn.query_row("SELECT COALESCE(SUM(cost_usd),0) FROM runs WHERE started_at>?", [now - 86400.0], |r| {
                 r.get::<_, f64>(0)
@@ -269,7 +324,7 @@ pub fn overview(ctx: &Ctx, conn: Option<&Connection>) -> Result<Value> {
     Ok(json!({
         "now": now, "home": ctx.home.display().to_string(),
         "daemon": {"running": pid.is_some(), "pid": pid},
-        "spend_24h": spend, "droids": droids, "needs_you": needs, "recent": recent,
+        "spend_24h": spend, "counts": counts, "droids": droids, "needs_you": needs, "recent": recent,
     }))
 }
 
@@ -456,6 +511,177 @@ pub fn transcript(
     }))
 }
 
+// ---- structured chat events / timeline ---------------------------------------------------
+
+const RESULT_TEXT_CHARS: usize = 1500;
+
+fn clip(s: &str, n: usize) -> String {
+    let t = s.trim();
+    if t.chars().count() <= n { t.to_string() } else { format!("{}…", crate::text::head(t, n)) }
+}
+
+/// One stream-json line as zero or more chat events (`k` = prompt | text | tool | tool_result | result).
+pub fn chat_events(ev: &Value) -> Vec<Value> {
+    let ty = ev.get("type").and_then(Value::as_str).unwrap_or("");
+    let mut out = vec![];
+    match ty {
+        "droids_run" => {
+            let p = ev.get("prompt").and_then(Value::as_str).unwrap_or("").trim();
+            out.push(json!({"k": "prompt", "text": clip(p, 20_000)}));
+        }
+        "assistant" => {
+            let content = ev.pointer("/message/content").and_then(Value::as_array).cloned().unwrap_or_default();
+            for b in content {
+                match b.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        let t = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                        if !t.is_empty() {
+                            out.push(json!({"k": "text", "text": t}));
+                        }
+                    }
+                    Some("tool_use") => {
+                        let name = b.get("name").and_then(Value::as_str).unwrap_or("?");
+                        let inp = b.get("input").filter(|i| !i.is_null()).cloned().unwrap_or(json!({}));
+                        out.push(json!({"k": "tool", "id": b.get("id").and_then(Value::as_str).unwrap_or(""),
+                            "name": name, "summary": render::tool_summary(name, &inp)}));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "user" => {
+            let content = ev.pointer("/message/content").and_then(Value::as_array).cloned().unwrap_or_default();
+            for b in content {
+                if b.get("type").and_then(Value::as_str) != Some("tool_result") {
+                    continue;
+                }
+                let text = match b.get("content") {
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .filter_map(|x| x.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    Some(Value::String(s)) => s.clone(),
+                    None | Some(Value::Null) => String::new(),
+                    Some(o) => o.to_string(),
+                };
+                let err = matches!(b.get("is_error"), Some(Value::Bool(true)));
+                out.push(json!({"k": "tool_result", "id": b.get("tool_use_id").and_then(Value::as_str).unwrap_or(""),
+                    "error": err, "text": clip(&text, RESULT_TEXT_CHARS)}));
+            }
+        }
+        "result" => {
+            let ok = ev.get("is_error").and_then(Value::as_bool) != Some(true)
+                && ev.get("subtype").and_then(Value::as_str) == Some("success");
+            out.push(json!({"k": "result", "ok": ok,
+                "subtype": ev.get("subtype").and_then(Value::as_str).unwrap_or(""),
+                "turns": ev.get("num_turns").and_then(Value::as_i64),
+                "cost": ev.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0),
+                "secs": ev.get("duration_ms").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0}));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// A run's transcript as structured chat events, a page at a time (same paging as `transcript`).
+pub fn run_events(conn: Option<&Connection>, run_id: i64, after: Option<u64>, max_bytes: u64) -> Result<Value> {
+    let Some(conn) = conn else { return Ok(json!({"state": "missing"})) };
+    let run: Option<Run> = conn.query_row("SELECT * FROM runs WHERE id=?", [run_id], Run::from_row).optional()?;
+    let Some(run) = run else { return Ok(json!({"state": "no-such-run"})) };
+    let running = run.status == "running";
+    let Some(log) = run.log_path.as_deref() else { return Ok(json!({"state": "pruned", "running": running})) };
+    let chunk = match read_lines(Path::new(log), after, max_bytes) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(json!({"state": "missing", "running": running}));
+        }
+        Err(e) => return Ok(json!({"state": "unreadable", "error": e.to_string(), "running": running})),
+    };
+    let events: Vec<Value> = chunk
+        .lines
+        .iter()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .flat_map(|ev| chat_events(&ev))
+        .collect();
+    Ok(json!({"state": "ok", "events": events, "next": chunk.next, "size": chunk.size,
+              "skipped": chunk.skipped, "running": running}))
+}
+
+/// Everything that happened to a droid, oldest first: assignments, runs, notes and operator messages.
+/// Covers the last `max_runs` runs (and anything after the oldest of them).
+pub fn timeline(ctx: &Ctx, conn: Option<&Connection>, name: &str, max_runs: i64) -> Result<Option<Value>> {
+    if !valid_name(name) || !ctx.list_droids().iter().any(|d| d == name) {
+        return Ok(None);
+    }
+    let mut items: Vec<(f64, Value)> = vec![];
+    let mut blocked = vec![];
+    if let Some(conn) = conn {
+        // `max_runs` counts real work: heartbeat check-ins ride along inside that window but never shrink it.
+        let runs = db::query_runs(
+            conn,
+            "SELECT * FROM (SELECT * FROM runs WHERE droid=?1 AND started_at >= COALESCE(
+                 (SELECT MIN(s) FROM (SELECT r.started_at AS s FROM runs r JOIN tasks t ON t.id=r.task_id
+                  WHERE r.droid=?1 AND t.kind!='heartbeat' ORDER BY r.id DESC LIMIT ?2)), 0)
+              ORDER BY id DESC LIMIT 500) ORDER BY id",
+            rusqlite::params![name, max_runs],
+        )?;
+        let since = runs.first().map_or(0.0, |r| r.started_at);
+        let tasks = db::query_tasks(
+            conn,
+            "SELECT * FROM tasks WHERE droid=? AND (created_at>=? OR status IN ('running','blocked')) ORDER BY id",
+            rusqlite::params![name, since],
+        )?;
+        let kind_of = |id: i64| tasks.iter().find(|t| t.id == id).map(|t| t.kind.clone());
+        for t in tasks.iter().filter(|t| t.kind != "heartbeat") {
+            items.push((t.created_at, json!({"type": "assignment", "t": t.created_at, "task": task_json(t)})));
+        }
+        for t in tasks.iter().filter(|t| t.status == "blocked") {
+            blocked.push(task_json(t));
+        }
+        for r in &runs {
+            let t = db::get_task(conn, r.task_id)?;
+            let mut v = run_json(r);
+            v["type"] = "run".into();
+            v["t"] = r.started_at.into();
+            v["run_id"] = r.id.into();
+            v["task_id"] = r.task_id.into();
+            v["task_title"] = t.as_ref().map(|t| t.title.clone()).into();
+            v["kind"] = t.as_ref().map(|t| t.kind.clone()).or_else(|| kind_of(r.task_id)).into();
+            items.push((r.started_at, v));
+        }
+        let mut stmt = conn.prepare(
+            "SELECT n.task_id, n.author, n.body, n.created_at FROM notes n JOIN tasks t ON t.id=n.task_id
+             WHERE t.droid=? AND n.created_at>=? ORDER BY n.id",
+        )?;
+        let notes = stmt.query_map(rusqlite::params![name, since], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, f64>(3)?))
+        })?;
+        for n in notes {
+            let (task_id, author, body, at) = n?;
+            items.push((at, json!({"type": "note", "t": at, "task_id": task_id, "author": author, "body": body})));
+        }
+        let mut stmt = conn.prepare(
+            "SELECT m.task_id, m.body, m.created_at, m.consumed_at FROM messages m JOIN tasks t ON t.id=m.task_id
+             WHERE t.droid=? AND (m.created_at>=? OR m.consumed_at IS NULL) ORDER BY m.id",
+        )?;
+        let msgs = stmt.query_map(rusqlite::params![name, since], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?, r.get::<_, Option<f64>>(3)?))
+        })?;
+        for m in msgs {
+            let (task_id, body, at, consumed) = m?;
+            items.push((
+                at,
+                json!({"type": "operator", "t": at, "task_id": task_id, "body": body,
+                                   "delivered": consumed.is_some()}),
+            ));
+        }
+    }
+    items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(Some(json!({"now": db::now(), "droid": name, "items": items.into_iter().map(|i| i.1).collect::<Vec<_>>(),
+                   "blocked": blocked})))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,7 +758,65 @@ mod tests {
         assert_eq!(c.lines, vec!["cccc"]);
     }
 
+    #[test]
+    fn chat_events_shapes() {
+        let ev = json!({"type":"assistant","message":{"content":[
+            {"type":"thinking","thinking":""},
+            {"type":"text","text":"  hi  "},{"type":"text","text":"   "},
+            {"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}});
+        assert_eq!(
+            chat_events(&ev),
+            vec![json!({"k":"text","text":"hi"}), json!({"k":"tool","id":"t1","name":"Bash","summary":"Bash(ls)"})]
+        );
+        let big = "x".repeat(5000);
+        let ev = json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"t1","content":big,"is_error":true},
+            {"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]}});
+        let out = chat_events(&ev);
+        assert_eq!(out[0]["error"], true);
+        assert_eq!(out[0]["text"].as_str().unwrap().chars().count(), RESULT_TEXT_CHARS + 1);
+        assert_eq!(out[1]["text"], "a\nb");
+        assert_eq!(chat_events(&json!({"type":"system"})), Vec::<Value>::new());
+        assert_eq!(chat_events(&json!({"type":"user","message":{"content":"plain"}})), Vec::<Value>::new());
+        let r = chat_events(
+            &json!({"type":"result","subtype":"success","num_turns":3,"total_cost_usd":0.5,"duration_ms":2500}),
+        );
+        assert_eq!((r[0]["ok"].clone(), r[0]["secs"].clone()), (json!(true), json!(2.5)));
+    }
+
+    #[test]
+    fn activity_clips_to_window() {
+        let mut b = vec![0.0; 24];
+        add_activity(&mut b, 100_000.0, 99_000.0, 100_000.0);
+        assert_eq!(b[23], 1000.0);
+        let mut b = vec![0.0; 24];
+        add_activity(&mut b, 100_000.0, 0.0, 200_000.0); // wider than the window
+        assert!(b.iter().all(|x| *x == 3600.0));
+        let mut b = vec![0.0; 24];
+        add_activity(&mut b, 100_000.0, 5.0, 10.0); // before the window
+        add_activity(&mut b, 100_000.0, 60.0, 50.0); // inverted
+        assert!(b.iter().all(|x| *x == 0.0));
+    }
+
     proptest! {
+        #[test]
+        fn activity_conserves_clipped_duration(a in 0f64..200_000.0, d in 0f64..100_000.0) {
+            let now = 150_000.0;
+            let mut b = vec![0.0; 24];
+            add_activity(&mut b, now, a, a + d);
+            let lo = a.max(now - 86400.0);
+            let hi = (a + d).min(now);
+            let want = (hi - lo).max(0.0);
+            prop_assert!((b.iter().sum::<f64>() - want).abs() < 1e-6);
+            prop_assert!(b.iter().all(|x| *x >= 0.0 && *x <= 3600.0 + 1e-9));
+        }
+
+        #[test]
+        fn chat_events_never_panics(s in ".*") {
+            if let Ok(v) = serde_json::from_str::<Value>(&s) { let _ = chat_events(&v); }
+            let _ = chat_events(&json!({"type":"assistant","message":{"content":[{"type":"tool_use","input":s}]}}));
+        }
+
         // Paging from 0 with any window at least as big as the longest line yields every line exactly once.
         #[test]
         fn paging_is_lossless(lines in proptest::collection::vec("[a-z0-9 ]{0,40}", 0..30), extra in 0u64..100, trailing in any::<bool>()) {

@@ -44,7 +44,7 @@ fn short(v: &Value, n: usize) -> String {
     if s.chars().count() <= n { s } else { format!("{}…", crate::text::head(&s, n - 1)) }
 }
 
-fn tool_summary(name: &str, inp: &Value) -> String {
+pub fn tool_summary(name: &str, inp: &Value) -> String {
     for key in ["command", "file_path", "pattern", "url", "query", "description", "prompt"] {
         if let Some(v) = inp.get(key) {
             return format!("{name}({})", short(v, 120));

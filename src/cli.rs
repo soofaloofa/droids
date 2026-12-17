@@ -358,6 +358,9 @@ enum Cmd {
         /// allow binding a non-loopback address (the UI can cancel tasks and message droids)
         #[arg(long)]
         allow_remote: bool,
+        /// open the UI in the default browser once it is listening
+        #[arg(long)]
+        open: bool,
     },
     /// delete old heartbeats and run logs
     Prune {
@@ -480,7 +483,7 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
         Cmd::Logs { target, follow, all_runs, run, full } => cmd_logs(ctx, &target, follow, all_runs, run, full),
         Cmd::Status => cmd_status(ctx),
         Cmd::Doctor => cmd_doctor(ctx),
-        Cmd::Ui { port, bind, allow_remote } => crate::ui::serve(ctx, &bind, port, allow_remote),
+        Cmd::Ui { port, bind, allow_remote, open } => crate::ui::serve(ctx, &bind, port, allow_remote, open),
         Cmd::Prune { older } => cmd_prune(ctx, older),
         Cmd::Daemon { action, max_concurrent, verbose } => cmd_daemon(ctx, &action, max_concurrent, verbose),
         Cmd::Note { text, r } => report(ctx, r.task, None, "", false, Some(text), Upd::default()),

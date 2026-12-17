@@ -73,12 +73,25 @@ droid daemon log                 # tail the scheduler log
 ## UI
 
 `droid ui [--port N]` serves a local web UI from the same binary (default
-`http://127.0.0.1:7878`): an overview (`droid status`), a filterable task list
-(`droid ps`), task detail with the run transcript live-tailing while a run is
-active, and a droid page (persona, standing orders, memory, config, history).
-You can give tasks and goals, message a task (answer a block, steer, reopen),
-cancel (with a confirm step) and pause/resume a droid. Editing persona or
-config is not in the UI.
+`http://127.0.0.1:7878`), laid out like a native Mac app:
+
+- **Crew sidebar** (left): every droid with live state (working, needs your
+  reply, paused, idle) and a badge for blocked tasks.
+- **Conversation** (centre): pick a droid to follow its work as a chat: the
+  tasks it was given, what it says, its tool calls (collapsed into groups), its
+  notes and your replies, live while a run is active. When it is blocked the
+  composer becomes a reply box; otherwise it steers the running task or gives a
+  new one.
+- **Inspector** (right): current goal with iteration and budget bars, queue,
+  24h spend and activity, heartbeat, recent tasks, and its persona, memory,
+  standing orders and config.
+- **Fleet** dashboard: who is working, what needs you (with inline reply),
+  per-droid cards with a 24h activity sparkline, and recent finishes.
+- **Tasks**: a filterable list and task detail (cancel, message, resume command).
+
+`droid ui --open` also opens it in your browser. For a Dock app, use your
+browser's "Add to Dock" / app mode on that URL. Light and dark mode follow the system. Editing persona or config is not in the UI.
+Screenshots: `docs/ui/`.
 
 - Reads use a read-only SQLite connection; every action calls the same code as
   the CLI (`give`, `goal`, `msg`, `cancel`, `pause`/`resume`).

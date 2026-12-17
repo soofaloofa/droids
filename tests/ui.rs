@@ -335,6 +335,71 @@ fn transcript_of_a_real_run_and_pruned_log() {
 }
 
 #[test]
+fn timeline_and_events_of_a_real_run() {
+    let h = Home::new();
+    h.set_mode("block", &[]);
+    let s = server(&h);
+    assert_eq!(get(&s, "/api/droid/nope/timeline").status, 404);
+    assert_eq!(get(&s, "/api/droid/b1/timeline?runs=3").status, 200);
+    assert_eq!(h.cli(&["give", "b1", "do it"]), 0);
+    h.run_once("b1"); // droid blocks itself
+    assert_eq!(post(&s, "/api/msg", json!({"id": 1, "text": "go ahead", "no_wake": true})).status, 200);
+    let t = j(&get(&s, "/api/droid/b1/timeline"));
+    let types: Vec<&str> = t["items"].as_array().unwrap().iter().map(|i| i["type"].as_str().unwrap()).collect();
+    assert!(types.contains(&"assignment") && types.contains(&"run") && types.contains(&"operator"), "{types:?}");
+    let times: Vec<f64> = t["items"].as_array().unwrap().iter().map(|i| i["t"].as_f64().unwrap()).collect();
+    assert!(times.windows(2).all(|w| w[0] <= w[1]), "sorted: {times:?}");
+    assert_eq!(t["blocked"][0]["id"], 1);
+    let op = t["items"].as_array().unwrap().iter().find(|i| i["type"] == "operator").unwrap();
+    assert_eq!(op["delivered"], false);
+    let run = t["items"].as_array().unwrap().iter().find(|i| i["type"] == "run").unwrap()["run_id"].as_i64().unwrap();
+    let e = j(&get(&s, &format!("/api/run/{run}/events")));
+    assert_eq!(e["state"], "ok");
+    let kinds: Vec<&str> = e["events"].as_array().unwrap().iter().map(|i| i["k"].as_str().unwrap()).collect();
+    assert_eq!(kinds.first(), Some(&"prompt"), "{kinds:?}");
+    assert!(kinds.contains(&"result") && kinds.contains(&"text"), "{kinds:?}");
+    let e2 = j(&get(&s, &format!("/api/run/{run}/events?after={}", e["next"])));
+    assert_eq!(e2["events"], json!([]));
+    assert_eq!(get(&s, "/api/run/1/events?after=x").status, 400);
+    assert_eq!(j(&get(&s, "/api/run/99/events"))["state"], "no-such-run");
+    let o = j(&get(&s, "/api/overview"));
+    assert_eq!(o["counts"]["blocked"], 1);
+    assert_eq!(o["droids"][0]["current"]["id"], 1);
+    assert_eq!(o["droids"][0]["activity"].as_array().unwrap().len(), 24);
+}
+
+#[test]
+fn timeline_window_counts_real_work_not_heartbeats() {
+    let h = Home::new();
+    let s = server(&h);
+    let work = add(&h, "real work", "done");
+    let hb = {
+        let conn = h.conn();
+        db::add_task(&conn, &NewTask { kind: "heartbeat".into(), ..NewTask::new("b1", "hb") }).unwrap()
+    };
+    let conn = h.conn();
+    let now = db::now();
+    conn.execute(
+        "INSERT INTO runs (task_id,droid,iteration,status,started_at) VALUES (?,?,1,'ok',?)",
+        rusqlite::params![work, "b1", now - 10000.0],
+    )
+    .unwrap();
+    for i in 0..30 {
+        conn.execute(
+            "INSERT INTO runs (task_id,droid,iteration,status,started_at) VALUES (?,?,1,'ok',?)",
+            rusqlite::params![hb, "b1", now - 9000.0 + i as f64],
+        )
+        .unwrap();
+    }
+    let t = j(&get(&s, "/api/droid/b1/timeline?runs=1"));
+    let runs: Vec<&Value> = t["items"].as_array().unwrap().iter().filter(|i| i["type"] == "run").collect();
+    assert_eq!(runs.len(), 31, "30 heartbeats must not push the one real run out of the window");
+    assert!(runs.iter().any(|r| r["task_id"] == work));
+    // an empty droid and a bogus `runs` value still answer
+    assert_eq!(get(&s, "/api/droid/b1/timeline?runs=abc").status, 200);
+}
+
+#[test]
 fn bind_policy() {
     assert!(resolve_bind("127.0.0.1", 1, false).is_ok());
     assert!(resolve_bind("localhost", 1, false).is_ok());

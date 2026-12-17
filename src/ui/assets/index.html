@@ -3,18 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <meta name="token" content="{{TOKEN}}">
-<title>droids</title>
+<title>Droids</title>
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-<header>
-  <a class="brand" href="#/">droids</a>
-  <nav><a href="#/">Overview</a><a href="#/tasks">Tasks</a></nav>
-  <span id="live" class="dim"></span>
-</header>
-<div id="err" hidden></div>
-<main id="main">loading…</main>
+<div id="app">
+  <aside id="sidebar" aria-label="Crew"></aside>
+  <section id="content">
+    <div id="err" role="alert" hidden></div>
+    <div id="view"></div>
+  </section>
+</div>
 <script src="/app.js"></script>
 </body>
 </html>
