@@ -1,0 +1,118 @@
+# droids
+
+Long-running Claude Code droid personas you hand tasks and goals to. A small local
+scheduler (like the kirocrew gateway, without the UI) wakes each droid up, runs a
+headless `claude -p` session for it, and keeps going over hours or days until the
+work is done. Droids can also check in on their own with a heartbeat, working from
+standing orders you give them.
+
+A droid's only integration is the `droid` CLI, which it calls through its
+normal Bash tool to report progress, finish, ask for help, snooze, or
+queue work. Everything else is stock Claude Code: your settings, skills,
+CLAUDE.md and plugins.
+
+## Install
+
+```sh
+cargo install --path .          # puts `droid` on your PATH (Rust 1.88+, SQLite is bundled)
+droid doctor                    # checks claude, login, database, daemon
+droid daemon install            # launchd agent: starts at login, restarts on crash
+                                # (or `droid daemon start` for a plain background process)
+```
+
+## Quick start
+
+```sh
+droid new scout --workspace ~/Projects/infra \
+    --persona "You are Scout, an SRE who keeps our services healthy." \
+    --heartbeat 30m --active-hours 08:00-19:00 \
+    --standing "Each morning, check last night's CI on main and queue fixes for real failures."
+
+droid give scout "Find why the nightly build failed and open a fix PR"   # one-shot task
+droid goal scout "Get the flaky-test count in repo X to zero" -b @plan.md # iterates until done
+droid give scout "Summarize new Datadog monitors" --at 09:00 --every 1d   # recurring
+droid ask  scout "Which k8s version is staging on?"                      # prints the answer
+droid chat scout                  # interactive Claude session as Scout; it can queue work
+
+droid status                      # daemon, droids, what needs you, recent results
+droid ps                          # active tasks   (droid ps -a: all, --heartbeats: include those)
+droid logs 7 -f                   # live transcript of task 7  (droid logs scout -f: everything Scout does)
+droid show 7                      # notes, runs, cost, result, session id
+droid msg 7 "use the staging cluster"   # answer a block, steer it, or reopen a finished task
+droid cancel 7
+```
+
+## Concepts
+
+| | |
+|---|---|
+| **droid** | `~/.droids/droids/<name>/`: `persona.md` (who it is), `standing.md` (standing orders), `memory.md` (durable notes the droid maintains), `droid.toml` (model, permissions, budgets, heartbeat), `workspace/`, `runs/` (transcripts). Persona, standing orders and memory go into the system prompt on every run. |
+| **task** | One-shot. Done when the droid calls `droid done`, or automatically with its final message when the run ends. |
+| **goal** | Open-ended. Each run resumes the same Claude conversation; between runs it waits `goal_interval`. Ends on `droid done`, or pauses at the iteration or budget cap (`droid msg` extends both). |
+| **recurring** | `--every 1d`: after each completion it's rescheduled with a fresh conversation. Combine with `--at 09:00` for "daily at 9". |
+| **heartbeat** | If `heartbeat` is set, an idle droid gets a periodic check-in, inside `active_hours` if you set them. It sees its standing orders, queue, blocked items and recent results. It can do quick checks itself and queues anything substantial with `droid give <self>`. When there's nothing to do it replies `HEARTBEAT_OK`. Heartbeats always start fresh, and can use a cheaper `heartbeat_model` and `heartbeat_budget_usd`. |
+| **run** | One `claude -p` invocation. Each droid runs one at a time, since its workspace is shared state. Up to `max_concurrent` droids run in parallel. |
+
+Inside a run the droid has `DROID_NAME` and `DROID_TASK_ID` set and uses `droid note`,
+`droid done`, `droid block`, `droid snooze 2h`, `droid fail`, `droid give <droid> ...` (delegate or
+queue follow-ups; the parent is recorded), `droid tasks` and `droid task show`.
+
+## Managing droids
+
+```sh
+droid ls                         # state, queue, next heartbeat
+droid edit scout [persona|config|standing|memory]   # opens $EDITOR, validates config
+droid standing scout "Watch my open PRs and queue a task when reviews arrive"
+droid heartbeat scout -w         # run a check-in now and watch it
+droid pause scout / droid resume scout
+droid rm scout                   # cancels its tasks, moves files to ~/.droids/trash
+droid prune --older 14d          # old heartbeats and run logs (the daemon also does this every 6h)
+droid daemon log                 # tail the scheduler log
+```
+
+## Safety rails
+
+- **Permissions.** The default is `permission_mode = "auto"`: Claude Code's classifier approves safe actions, so nobody needs to be at the keyboard. For a tighter droid, use `dontAsk` plus an explicit `allowed_tools`. Use `bypassPermissions` only in a sandbox.
+- **Money.** `max_budget_usd` per run, `task_budget_usd` per task, `max_iterations` per goal, `heartbeat_budget_usd` per check-in. A single run is never allowed more than the task has left. A recurring task's budget applies to each occurrence. `droid status` shows spend over the last 24h.
+- **Failures.** `run_timeout` kills a stuck run. Failed runs back off (1m, 4m, 9m…) and the task fails after `max_errors` in a row. Rate limits and network errors don't count as failures, up to 8 retries in a row. After a rate limit, the task waits for the limit to reset and the whole crew holds off. After a network error, only that task retries, 2 minutes later. A daemon crash or restart kills any orphaned `claude` processes before re-queuing their tasks.
+- **Restarts.** `droid daemon stop`, a crash, or a reboot puts in-flight tasks back in the queue without counting the run. They resume the same conversation.
+- **Visibility.** You get macOS notifications when a task is blocked, failed or done. Configure them in `~/.droids/config.toml`, including `notify_command` for Slack or ntfy hooks:
+
+```toml
+max_concurrent = 4
+notify = ["blocked", "failed", "done"]
+banner = true
+notify_command = "curl -s -d \"$DROID_NAME #$DROID_TASK_ID $DROID_EVENT: $DROID_MESSAGE\" ntfy.sh/my-droids"
+retention = "30d"
+```
+
+- **Inspect or take over.** `droid show <id>` prints `claude --resume <session>`, so you can open any droid conversation interactively.
+
+## Cost of heartbeats
+
+Every heartbeat is a real Claude call: the system prompt, your CLAUDE.md and a short
+prompt. Expect roughly a cent per check-in on Haiku, a few cents on larger models.
+A 30-minute heartbeat inside a 10-hour window is about 20 calls a day. Use
+`heartbeat_model = "haiku"` for droids whose standing orders are simple checks.
+
+## Layout
+
+```
+src/
+  main.rs     entry point
+  cli.rs      operator + droid-side commands (clap)
+  daemon.rs   scheduler loop, heartbeats, pruning, pidfile lock, launchd install
+  runner.rs   one run: build the claude command, parse stream-json, state transitions
+  prompts.rs  operating manual, task / goal / heartbeat prompts
+  config.rs   droid.toml + config.toml parsing and validation
+  notify.rs   macOS banners + notify_command
+  db.rs       SQLite schema (tasks, runs, notes, messages) + migrations
+  render.rs   transcript rendering, terminal colors
+  paths.rs    ~/.droids layout and the process context (env vars)
+tests/        state machine, heartbeat and daemon tests against a fake `claude`
+              (tests/fakebin/claude, a shell script)
+```
+
+`cargo test` runs everything. All state is in `~/.droids/droids.db` (SQLite, WAL), so
+a future UI can read it directly or sit behind a thin HTTP layer. `DROIDS_HOME`
+overrides `~/.droids`.
