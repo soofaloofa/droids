@@ -218,3 +218,15 @@ textarea.edit{width:100%;min-height:320px;resize:vertical;box-sizing:border-box;
 .trail{list-style:none;margin:0;padding:0 0 0 12px;border-left:2px solid var(--line)}
 .trail li{padding:4px 0;display:flex;gap:10px}
 .trail li span:first-child{flex:1}
+/* rendered markdown documents (persona, memory, orders) */
+.doc.md{white-space:normal;font:13px/1.5 -apple-system,system-ui,sans-serif}
+.md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}
+.md h2,.md h3,.md h4,.md h5,.md h6{margin:1em 0 .4em;line-height:1.25}
+.md h2{font-size:16px}.md h3{font-size:14.5px}.md h4,.md h5,.md h6{font-size:13px;color:var(--fg2)}
+.md p{margin:0 0 .6em}
+.md ul,.md ol{margin:.2em 0 .6em;padding-left:1.4em}.md li ul,.md li ol{margin:.1em 0}
+.md blockquote{margin:.4em 0 .6em;padding:0 0 0 10px;border-left:3px solid var(--line);color:var(--fg2)}
+.md hr{border:0;border-top:1px solid var(--line);margin:.8em 0}
+.md code{font-family:var(--mono);font-size:12px;background:rgba(127,127,127,.18);padding:0 4px;border-radius:4px}
+.md pre{background:rgba(127,127,127,.16);padding:8px 10px;border-radius:10px;overflow:auto;margin:.4em 0 .6em;font:12px/1.4 var(--mono);white-space:pre-wrap}
+.md pre code{background:none;padding:0}

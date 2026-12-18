@@ -58,13 +58,15 @@ const pill = (s, text) => h('span', { class: 'pill ' + cls(s) }, text || s);
 // ---- markdown-lite -> DOM (no HTML) ---------------------------------------------------------
 function inline(text) {
   const out = [];
-  const re = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|(https?:\/\/[^\s)<>]+)/g;
+  const re = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)<>]+)\)|(https?:\/\/[^\s)<>]+)|(?<![\w*])\*([^*\n]+)\*(?![\w*])/g;
   let last = 0, m;
   while ((m = re.exec(text))) {
     if (m.index > last) out.push(text.slice(last, m.index));
     if (m[1] != null) out.push(h('code', {}, m[1]));
     else if (m[2] != null) out.push(h('b', {}, m[2]));
-    else out.push(h('a', { href: m[3], target: '_blank', rel: 'noopener noreferrer' }, m[3]));
+    else if (m[4] != null) out.push(h('a', { href: m[4], target: '_blank', rel: 'noopener noreferrer' }, m[3]));
+    else if (m[5] != null) out.push(h('a', { href: m[5], target: '_blank', rel: 'noopener noreferrer' }, m[5]));
+    else out.push(h('i', {}, m[6]));
     last = re.lastIndex;
   }
   if (last < text.length) out.push(text.slice(last));
@@ -82,6 +84,64 @@ function md(text) {
     }
   });
   return out;
+}
+
+// Block-level markdown for whole documents (persona, memory, orders). Headings, lists, quotes,
+// rules, fenced code and paragraphs; everything is built from text nodes, never HTML.
+function mdDoc(text) {
+  const out = [];
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  let i = 0, para = [];
+  const flush = () => { if (para.length) out.push(h('p', {}, para.flatMap((l, j) => [j ? h('br') : null, inline(l)]))); para = []; };
+  const item = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+  while (i < lines.length) {
+    const l = lines[i];
+    let m;
+    if ((m = /^\s*(```|~~~)/.exec(l))) {
+      flush();
+      const body = [];
+      for (i++; i < lines.length && !lines[i].trimStart().startsWith(m[1]); i++) body.push(lines[i]);
+      i++;
+      out.push(h('pre', {}, h('code', {}, body.join('\n'))));
+    } else if ((m = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(l))) {
+      flush(); out.push(h('h' + Math.min(6, m[1].length + 1), {}, inline(m[2]))); i++;
+    } else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) {
+      flush(); out.push(h('hr')); i++;
+    } else if (/^\s*>/.test(l)) {
+      flush();
+      const q = [];
+      for (; i < lines.length && /^\s*>/.test(lines[i]); i++) q.push(lines[i].replace(/^\s*> ?/, ''));
+      out.push(h('blockquote', {}, mdDoc(q.join('\n'))));
+    } else if (item.test(l)) {
+      flush();
+      const first = item.exec(l);
+      const base = first[1].length, ordered = /\d/.test(first[2]);
+      const items = [];
+      for (; i < lines.length; i++) {
+        const im = item.exec(lines[i]);
+        if (im && im[1].length >= base) items.push({ depth: im[1].length - base, ordered: /\d/.test(im[2]), text: im[3] });
+        else if (!im && items.length && /^\s+\S/.test(lines[i])) items[items.length - 1].text += ' ' + lines[i].trim();
+        else break;
+      }
+      out.push(listTree(items, ordered));
+    } else if (!l.trim()) { flush(); i++; }
+    else { para.push(l); i++; }
+  }
+  flush();
+  return out;
+}
+// Nest flat list items by indentation: deeper items become a child list of the previous item.
+function listTree(items, ordered) {
+  const list = h(ordered ? 'ol' : 'ul', {});
+  let k = 0;
+  while (k < items.length) {
+    const li = h('li', {}, inline(items[k].text));
+    const sub = [];
+    for (k++; k < items.length && items[k].depth > items[0].depth; k++) sub.push(items[k]);
+    if (sub.length) { const min = Math.min(...sub.map(x => x.depth)); li.append(listTree(sub.map(x => ({ ...x, depth: x.depth - min })), sub[0].ordered)); }
+    list.append(li);
+  }
+  return list;
 }
 
 // ---- api ----------------------------------------------------------------------------------
@@ -394,7 +454,7 @@ function inspector(d, o, tl) {
     body = editing && editing.droid === d.name && editing.tab === inspTab ? editor(d) : [
       h('div', { class: 'row' }, h('span', { class: 'sp' }),
         h('button', { class: 'btn sm', onclick: () => { editing = { droid: d.name, tab: inspTab, base: txt, text: txt }; drawInspector(true); } }, 'Edit')),
-      h('div', { class: 'doc' + (inspTab === 'config' ? '' : ' prose') }, txt.trim() ? txt : '(empty)'),
+      inspTab === 'config' || !txt.trim() ? h('div', { class: 'doc' }, txt.trim() ? txt : '(empty)') : h('div', { class: 'doc md' }, mdDoc(txt)),
     ];
   }
   return [
