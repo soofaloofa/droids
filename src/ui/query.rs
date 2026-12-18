@@ -175,8 +175,37 @@ pub fn task_json(t: &Task) -> Value {
         "every_s": t.every_s, "max_iterations": t.max_iterations, "iterations": t.iterations,
         "cost_usd": t.cost_usd, "budget_usd": t.budget_usd, "session_id": t.session_id,
         "result": t.result, "parent_id": t.parent_id, "created_by": t.created_by,
-        "created_at": t.created_at, "updated_at": t.updated_at,
+        "created_at": t.created_at, "updated_at": t.updated_at, "handoff": t.handoff,
     })
+}
+
+/// Every goal (newest first, up to 100) with its roadmap and the runtime's latest
+/// routing note: who holds it now and why.
+pub fn goals(ctx: &Ctx, conn: Option<&Connection>) -> Result<Value> {
+    let Some(conn) = conn else { return Ok(json!({"now": db::now(), "goals": []})) };
+    let rows = db::query_tasks(conn, "SELECT * FROM tasks WHERE kind='goal' ORDER BY id DESC LIMIT 100", [])?;
+    let mut out = vec![];
+    for t in &rows {
+        let mut v = task_json(t);
+        v["roadmap"] = roadmap_json(ctx, t.id);
+        v["last_route"] = db::notes(conn, t.id, 200)?
+            .iter()
+            .rev()
+            .find(|n| is_route_note(&n.author, &n.body))
+            .map(|n| json!({"body": n.body, "created_at": n.created_at}))
+            .unwrap_or(Value::Null);
+        out.push(v);
+    }
+    Ok(json!({"now": db::now(), "goals": out}))
+}
+
+/// A note recording where a goal went next (see `runner::route_goal` and `actions::escalate`).
+pub fn is_route_note(author: &str, body: &str) -> bool {
+    (author == "runtime"
+        && ["Assigned to @", "Next item to @", "Back to the coordinator", "Paused: "]
+            .iter()
+            .any(|p| body.starts_with(p)))
+        || body.starts_with("escalated to the ")
 }
 
 /// A task's roadmap (the ledger's checklist) as JSON.
@@ -301,7 +330,7 @@ pub fn overview(ctx: &Ctx, conn: Option<&Connection>) -> Result<Value> {
     for n in ctx.list_droids() {
         droids.push(droid_json(ctx, conn, &n)?);
     }
-    let (mut spend, mut needs, mut recent) = (0.0, vec![], vec![]);
+    let (mut spend, mut needs, mut recent, mut goals_active) = (0.0, vec![], vec![], 0i64);
     let mut counts = serde_json::Map::new();
     for st in STATUSES {
         counts.insert(st.into(), 0.into());
@@ -331,11 +360,17 @@ pub fn overview(ctx: &Ctx, conn: Option<&Connection>) -> Result<Value> {
             [now - 86400.0],
         )?;
         recent = t.iter().map(task_json).collect();
+        goals_active = conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE kind='goal' AND status IN ('pending','running','blocked')",
+            [],
+            |r| r.get(0),
+        )?;
     }
     Ok(json!({
         "now": now, "home": ctx.home.display().to_string(),
         "daemon": {"running": pid.is_some(), "pid": pid},
         "spend_24h": spend, "counts": counts, "droids": droids, "needs_you": needs, "recent": recent,
+        "goals_active": goals_active,
     }))
 }
 
@@ -354,7 +389,10 @@ pub fn task_detail(ctx: &Ctx, conn: Option<&Connection>, id: i64) -> Result<Opti
     let Some(t) = db::get_task(conn, id)? else { return Ok(None) };
     let notes: Vec<Value> = db::notes(conn, id, 1000)?
         .iter()
-        .map(|n| json!({"author": n.author, "body": n.body, "created_at": n.created_at}))
+        .map(|n| {
+            json!({"author": n.author, "body": n.body, "created_at": n.created_at,
+                   "route": is_route_note(&n.author, &n.body)})
+        })
         .collect();
     let queued: Vec<Value> =
         db::pending_messages(conn, id)?.iter().map(|m| json!({"body": m.body, "created_at": m.created_at})).collect();

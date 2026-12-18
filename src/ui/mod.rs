@@ -169,6 +169,7 @@ impl Server {
         let id = |s: &str| s.parse::<i64>().map_err(|_| CliError(format!("bad id {s:?}")));
         let v = match parts.as_slice() {
             ["overview"] => query::overview(&self.ctx, conn)?,
+            ["goals"] => query::goals(&self.ctx, conn)?,
             ["tasks"] => match query::TaskFilter::parse(q) {
                 Ok(f) => query::tasks(conn, &f)?,
                 Err(e) => return Ok(Resp::err(400, e)),

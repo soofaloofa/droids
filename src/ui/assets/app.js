@@ -129,21 +129,27 @@ function hasDraft(root) {
   return [...root.querySelectorAll('input,textarea')].some(e => e === document.activeElement || (e.type !== 'checkbox' && e.value));
 }
 
-function giveForm(droids, fixed) {
-  const sel = fixed ? null : h('select', { 'aria-label': 'droid' }, droids.map(d => h('option', { value: d }, d)));
-  const title = h('input', { type: 'text', placeholder: 'What should it do?' });
-  const body = h('textarea', { rows: 3, placeholder: 'Details (optional)' });
-  const goal = h('input', { type: 'checkbox' });
-  const budget = h('input', { type: 'number', step: '0.5', min: '0', placeholder: 'Budget $' });
-  const after = h('input', { type: 'text', placeholder: 'Start after, e.g. 30m' });
+const COORD = 'coordinator';
+// The give form. `asGoal` fixes it to goals: no droid to pick, since the coordinator plans.
+function giveForm(droids, fixed, asGoal) {
+  const workers = droids.filter(d => d !== COORD);
+  const sel = fixed || asGoal ? null : h('select', { 'aria-label': 'droid' }, workers.map(d => h('option', { value: d }, d)));
+  const title = h('input', { type: 'text', placeholder: asGoal ? 'What should the crew achieve?' : 'What should it do?', 'aria-label': 'title' });
+  const body = h('textarea', { rows: 3, placeholder: 'Details (optional)', 'aria-label': 'details' });
+  const goal = h('input', { type: 'checkbox', checked: !!asGoal, onchange: () => { if (sel) sel.hidden = goal.checked; hint.hidden = !goal.checked; } });
+  const hint = h('div', { class: 'dim', hidden: !asGoal }, 'The coordinator writes the roadmap and hands each item to a droid, one at a time.');
+  const budget = h('input', { type: 'number', step: '0.5', min: '0', placeholder: 'Budget $', 'aria-label': 'budget' });
+  const after = h('input', { type: 'text', placeholder: 'Start after, e.g. 30m', 'aria-label': 'start after' });
   return h('form', { class: 'give', onsubmit: ev => {
     ev.preventDefault();
     if (!title.value.trim()) return;
-    act('/api/give', { droid: fixed || sel.value, title: title.value, body: body.value, goal: goal.checked,
+    const g = goal.checked, droid = g ? COORD : fixed || sel.value;
+    act('/api/give', { droid, title: title.value, body: body.value, goal: g,
       budget: budget.value === '' ? null : Number(budget.value), after: after.value },
-    r => { title.value = ''; body.value = ''; go(goal.checked ? '#/task/' + r.id : '#/droid/' + encodeURIComponent(fixed || sel.value)); });
-  } }, sel, title, body, h('div', { class: 'row' }, h('label', { class: 'row', title: 'The coordinator plans it and assigns each item to a droid' }, goal, 'Goal for the crew'), budget, after,
-    h('span', { style: 'flex:1' }), h('button', { class: 'btn primary' }, 'Give')));
+    r => { title.value = ''; body.value = ''; go(g ? '#/task/' + r.id : '#/droid/' + encodeURIComponent(droid)); });
+  } }, sel, title, body, hint, h('div', { class: 'row' },
+    asGoal ? null : h('label', { class: 'row', title: 'The coordinator plans it and assigns each item to a droid' }, goal, 'Goal for the crew'), budget, after,
+    h('span', { style: 'flex:1' }), h('button', { class: 'btn primary' }, asGoal ? 'Give goal' : 'Give')));
 }
 
 // ---- sidebar --------------------------------------------------------------------------------
@@ -158,6 +164,7 @@ function renderSidebar() {
   fill($side,
     h('div', { class: 'brand' }, h('div', { class: 'logo' }, '◆'), 'Droids'),
     item('#/', ic('▦', '#007aff'), 0, 'Fleet', null, blocked || null),
+    item('#/goals', ic('◎', '#af52de'), 0, 'Goals', o.goals_active ? o.goals_active + ' in progress' : null, null),
     item('#/tasks', ic('☰', '#8e8e93'), 0, 'Tasks', null, null),
     h('div', { class: 'sec' }, 'Crew'),
     o.droids.length ? o.droids.map(d => {
@@ -327,9 +334,32 @@ function roadmapBar(rm) {
   return [h('div', { class: 'bar-t', style: 'margin-top:8px' }, h('i', { style: 'width:' + Math.round(rm.done / rm.total * 100) + '%' })),
     h('div', { class: 'cap' }, h('span', {}, 'Roadmap ' + rm.done + ' of ' + rm.total), h('span', {}, rm.next ? 'next: ' + rm.next.slice(0, 40) : 'complete'))];
 }
-function roadmapList(rm) {
-  if (!rm || !rm.total) return h('div', { class: 'dim' }, 'No roadmap yet: the first run writes one into the ledger.');
-  return h('ul', { class: 'roadmap' }, rm.items.map(i => h('li', { class: i.done ? 'done' : '' }, h('span', { class: 'ck' }, i.done ? '✔' : '○'), h('span', {}, inline(i.text)))));
+const known = name => !!(OV && OV.droids.some(d => d.name === name && d.name !== COORD));
+// A roadmap item's assignee, flagged when no droid by that name can take the work.
+function assigneeChip(a) {
+  return known(a) ? h('a', { class: 'chip', href: '#/droid/' + encodeURIComponent(a) }, avatar(a, 16), a)
+    : h('span', { class: 'chip warn', title: 'No droid by this name can take work' }, '@' + a + ' ?');
+}
+function roadmapList(rm, isGoal) {
+  if (!rm || !rm.total) return h('div', { class: 'dim' }, isGoal ? 'No roadmap yet: the coordinator writes one on its first run.' : 'No roadmap yet: the first run writes one into the ledger.');
+  const cur = rm.items.findIndex(i => !i.done);
+  return h('ul', { class: 'roadmap' }, rm.items.map((i, n) => {
+    const text = i.assignee ? i.text.replace(/^@\S+\s*/, '') : i.text;
+    return h('li', { class: i.done ? 'done' : n === cur ? 'cur' : '' }, h('span', { class: 'ck' }, i.done ? '✔' : n === cur ? '▸' : '○'),
+      h('span', { class: 'tx' }, inline(text)), i.assignee ? assigneeChip(i.assignee) : isGoal && !i.done ? h('span', { class: 'chip warn' }, 'unassigned') : null);
+  }));
+}
+// Who holds a goal now, and whether it goes back to the coordinator when this run ends.
+function holder(t) {
+  const planning = t.droid === COORD;
+  return h('div', { class: 'holder' }, avatar(t.droid, 20, t.status === 'running' ? 'working' : null),
+    planning ? [h('b', {}, 'Coordinator'), t.status === 'running' ? ' planning' : t.status === 'blocked' ? ' needs you' : t.status === 'pending' ? ' to plan' : '']
+      : [t.status === 'running' ? 'Working: ' : 'With ', h('a', { href: '#/droid/' + encodeURIComponent(t.droid) }, h('b', {}, t.droid))],
+    t.handoff ? h('span', { class: 'handoff', title: 'A block, fail or done report: the coordinator wakes when this run ends' }, '→ back to ' + t.handoff + ' after this run') : null);
+}
+function escalate(t) {
+  const why = prompt('Hand #' + t.id + ' to the coordinator to plan across the crew.\nWhy? (optional, it reads this)', '');
+  if (why !== null) act('/api/escalate', { id: t.id, why: why.trim() }, () => go('#/task/' + t.id));
 }
 
 function inspector(d, o, tl) {
@@ -507,6 +537,47 @@ function tasksView(query) {
   };
 }
 
+// ---- goals ----------------------------------------------------------------------------------
+const OPEN = ['pending', 'running', 'blocked'];
+function goalCard(g, now) {
+  const rm = g.roadmap, next = rm.items.find(i => !i.done);
+  const input = h('input', { type: 'text', placeholder: 'Reply to the ' + (g.droid === COORD ? 'coordinator' : g.droid) + '…', 'aria-label': 'reply' });
+  return h('div', { class: 'gcard' + (g.status === 'blocked' ? ' blocked' : '') },
+    h('div', { class: 'top' }, h('a', { href: '#/task/' + g.id }, '#' + g.id + ' ' + g.title), pill(g.status, g.status === 'blocked' ? 'needs you' : g.status)),
+    holder(g),
+    rm.total ? roadmapBar(rm) : h('div', { class: 'cap' }, h('span', {}, 'No roadmap yet'), h('span', {}, '')),
+    next ? h('div', { class: 'row' }, h('span', { class: 'dim' }, 'Next'), h('span', { class: 'sp' }, inline(next.assignee ? next.text.replace(/^@\S+\s*/, '') : next.text)),
+      next.assignee ? assigneeChip(next.assignee) : h('span', { class: 'chip warn' }, 'unassigned')) : null,
+    g.status === 'blocked' && g.result ? h('pre', { class: 'why' }, g.result) : null,
+    g.status === 'blocked' ? h('form', { class: 'reply', onsubmit: ev => { ev.preventDefault(); if (input.value.trim()) reply(g.id, input.value).then(() => { input.value = ''; }); } },
+      input, h('button', { class: 'btn primary' }, 'Reply')) : null,
+    g.last_route && g.status !== 'blocked' ? h('div', { class: 'route', title: ago(g.last_route.created_at, now) }, g.last_route.body) : null,
+    h('div', { class: 'foot' }, h('span', {}, 'Runs ' + g.iterations + (g.max_iterations ? '/' + g.max_iterations : '')),
+      h('span', {}, usd(g.cost_usd) + (g.budget_usd != null ? ' of ' + usd(g.budget_usd) : '')), h('span', {}, ago(g.updated_at, now))));
+}
+
+const goalsView = {
+  async refresh(first) {
+    if (!first && hasDraft($view)) return;
+    const r = await api('/api/goals');
+    const open = r.goals.filter(g => OPEN.includes(g.status));
+    const blocked = open.filter(g => g.status === 'blocked'), moving = open.filter(g => g.status !== 'blocked');
+    const closed = r.goals.filter(g => !OPEN.includes(g.status));
+    fill($view, h('div', { class: 'page' },
+      h('h1', {}, 'Goals'),
+      h('p', { class: 'sub' }, 'Work the coordinator plans and hands to the crew, one roadmap item at a time.'),
+      h('details', { open: !r.goals.length }, h('summary', { class: 'sec', style: 'cursor:pointer;padding-left:0' }, 'New goal'), giveForm(OV.droids.map(d => d.name), null, true)),
+      blocked.length ? [h('h2', {}, 'Needs you'), h('div', { class: 'gcards' }, blocked.map(g => goalCard(g, r.now)))] : null,
+      h('h2', {}, 'In progress'),
+      moving.length ? h('div', { class: 'gcards' }, moving.map(g => goalCard(g, r.now))) : h('div', { class: 'list' }, h('div', { class: 'empty' }, 'No goals in progress')),
+      closed.length ? [h('h2', {}, 'Finished'), h('table', {}, h('thead', {}, h('tr', {}, ['Goal', 'Status', 'Roadmap', 'Runs', 'Cost', 'Updated'].map(x => h('th', {}, x)))),
+        h('tbody', {}, closed.map(g => h('tr', { class: 'click', onclick: goTo('#/task/' + g.id) },
+          h('td', {}, h('b', {}, g.title), h('div', { class: 'dim' }, '#' + g.id)), h('td', {}, pill(g.status)),
+          h('td', {}, g.roadmap.total ? g.roadmap.done + '/' + g.roadmap.total : '–'), h('td', {}, g.iterations),
+          h('td', {}, usd(g.cost_usd)), h('td', { class: 'dim' }, ago(g.updated_at, r.now))))))] : null));
+  },
+};
+
 // An open edit of a task's instructions or ledger (same conflict rule as droid files).
 let tedit = null;
 function taskFile(d, file, label, hint) {
@@ -539,26 +610,33 @@ function taskView(id) {
       const input = h('input', { type: 'text', placeholder: t.status === 'blocked' ? 'Answer…' : 'Message, steer or reopen…' });
       const copy = d.resume_cmd ? h('button', { class: 'btn sm', onclick: ev => navigator.clipboard.writeText(d.resume_cmd).then(() => { ev.target.textContent = 'Copied'; }) }, 'Copy resume command') : null;
       const live = !['done', 'failed', 'cancelled'].includes(t.status);
+      const isGoal = t.kind === 'goal';
+      const route = isGoal ? d.notes.filter(n => n.route) : [];
+      const notes = isGoal ? d.notes.filter(n => !n.route) : d.notes;
       fill($view, h('div', { class: 'page' },
-        h('div', { class: 'row' }, avatar(t.droid, 28), h('a', { href: '#/droid/' + encodeURIComponent(t.droid) }, t.droid), pill(t.status), h('span', { class: 'dim' }, t.kind + ' · by ' + t.created_by + ' · ' + ago(t.created_at, now))),
+        h('div', { class: 'row' }, avatar(t.droid, 28), h('a', { href: '#/droid/' + encodeURIComponent(t.droid) }, t.droid), pill(t.status), h('span', { class: 'dim' }, t.kind + ' · by ' + t.created_by + ' · ' + ago(t.created_at, now)),
+          isGoal ? h('a', { class: 'dim', href: '#/goals' }, 'all goals') : null),
         h('h1', { style: 'margin-top:10px' }, '#' + t.id + ' ' + t.title),
-        h('p', { class: 'sub' }, (t.kind === 'goal' ? 'Goal · now with ' + t.droid + ' · ' : '') + 'Runs ' + (t.max_iterations ? t.iterations + '/' + t.max_iterations : t.iterations) + ' · ' + usd(t.cost_usd) + (t.budget_usd != null ? ' of ' + usd(t.budget_usd) : '')),
+        isGoal && live ? holder(t) : null,
+        h('p', { class: 'sub', style: 'margin-top:8px' }, (isGoal ? 'Goal · ' : '') + 'Runs ' + (t.max_iterations ? t.iterations + '/' + t.max_iterations : t.iterations) + ' · ' + usd(t.cost_usd) + (t.budget_usd != null ? ' of ' + usd(t.budget_usd) : '')),
         d.parent ? h('p', {}, 'Parent: ', h('a', { href: '#/task/' + d.parent.id }, '#' + d.parent.id + ' ' + d.parent.title)) : null,
         d.children.length ? h('p', {}, 'Follow-ups: ', d.children.map(c => h('a', { href: '#/task/' + c.id, style: 'margin-right:10px' }, '#' + c.id + ' ' + c.title))) : null,
         t.body ? h('div', { class: 'pre' }, t.body) : null,
         t.result ? [h('h2', {}, 'Result'), h('div', { class: 'pre' }, t.result)] : null,
         h('div', { class: 'row', style: 'margin:12px 0' }, h('a', { class: 'btn primary', href: '#/droid/' + encodeURIComponent(t.droid) }, 'Open conversation'), copy,
-          live && t.kind === 'task' ? h('button', { class: 'btn', title: 'Hand it to the coordinator to plan across the crew', onclick: () => { if (confirm('Hand #' + t.id + ' to the coordinator as a goal?')) act('/api/escalate', { id: t.id }); } }, 'Make it a goal') : null,
+          live && t.kind === 'task' ? h('button', { class: 'btn', title: 'Hand it to the coordinator to plan across the crew', onclick: () => escalate(t) }, 'Make it a goal') : null,
           live ? h('button', { class: 'btn danger', onclick: () => { if (confirm('Cancel #' + t.id + (t.status === 'running' ? ' and kill its run' : '') + '?')) act('/api/cancel', { id: t.id, expect: t.status }); } }, 'Cancel task') : null),
         h('form', { class: 'reply', onsubmit: ev => { ev.preventDefault(); if (input.value.trim()) act('/api/msg', { id: t.id, text: input.value, no_wake: false }, () => { input.value = ''; }); } }, input, h('button', { class: 'btn' }, 'Send')),
         t.kind !== 'heartbeat' ? [
           h('h2', {}, 'Roadmap' + (d.roadmap.total ? ' · ' + d.roadmap.done + ' of ' + d.roadmap.total : '')),
-          roadmapList(d.roadmap),
-          taskFile(d, 'instructions', 'Instructions', 'yours: the droid reads it every run and cannot edit it'),
-          taskFile(d, 'ledger', 'Ledger', 'the droid\'s working memory'),
+          roadmapList(d.roadmap, isGoal),
+          isGoal ? [h('h2', {}, 'Hand-offs'), route.length ? h('ul', { class: 'trail' }, route.map(n => h('li', {}, h('span', {}, n.body), h('span', { class: 'dim' }, ago(n.created_at, now)))))
+            : h('div', { class: 'dim' }, 'None yet')] : null,
+          taskFile(d, 'instructions', 'Instructions', isGoal ? 'yours: every droid on this goal reads it and none can edit it' : 'yours: the droid reads it every run and cannot edit it'),
+          taskFile(d, 'ledger', 'Ledger', isGoal ? 'shared by the coordinator and each droid it hands an item to' : 'the droid\'s working memory'),
         ] : null,
         h('h2', {}, 'Notes'),
-        d.notes.length || d.queued.length ? h('div', { class: 'list' }, d.notes.map(n => h('div', { class: 'li' }, h('b', {}, n.author), h('span', { class: 'ti', style: 'white-space:normal' }, n.body), h('span', { class: 'dim' }, ago(n.created_at, now)))),
+        notes.length || d.queued.length ? h('div', { class: 'list' }, notes.map(n => h('div', { class: 'li' }, h('b', {}, n.author), h('span', { class: 'ti', style: 'white-space:normal' }, n.body), h('span', { class: 'dim' }, ago(n.created_at, now)))),
           d.queued.map(m => h('div', { class: 'li' }, h('b', {}, 'You'), h('span', { class: 'ti' }, m.body), pill('pending', 'queued')))) : h('div', { class: 'dim' }, 'None'),
         h('h2', {}, 'Runs'),
         d.runs.length ? h('div', { class: 'list' }, d.runs.map(r => h('div', { class: 'li', onclick: goTo('#/droid/' + encodeURIComponent(t.droid) + '?run=' + r.id) },
@@ -576,6 +654,7 @@ function makeView() {
   const p = path.split('/').filter(Boolean);
   if (!p.length) return fleet;
   if (p[0] === 'tasks') return tasksView(query);
+  if (p[0] === 'goals') return goalsView;
   if (p[0] === 'task' && /^\d+$/.test(p[1] || '')) return taskView(p[1]);
   if (p[0] === 'droid' && p[1]) return droidView(decodeURIComponent(p[1]));
   return { async refresh() { fill($view, h('div', { class: 'page empty' }, 'Not found')); } };

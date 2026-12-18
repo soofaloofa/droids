@@ -532,3 +532,55 @@ fn escalate_from_the_ui() {
     let r = post(&s, "/api/give", json!({"droid": "b1", "title": "crew", "goal": true}));
     assert_eq!(h.task(j(&r)["id"].as_i64().unwrap()).droid, "coordinator");
 }
+
+#[test]
+fn goals_list_roadmap_holder_and_route() {
+    let h = Home::new();
+    let s = server(&h);
+    assert_eq!(h.cli(&["give", "b1", "plain"]), 0);
+    let r = j(&post(&s, "/api/give", json!({"droid": "coordinator", "title": "crew work", "goal": true})));
+    let g = r["id"].as_i64().unwrap();
+    std::fs::write(droids::ledger::ledger_path(&h.ctx, g), "- [x] @b1 one\n- [ ] @b1 two\n").unwrap();
+    let conn = h.conn();
+    db::add_note(&conn, g, "runtime", "Run 1 ended without updating ledger.md.").unwrap();
+    db::add_note(&conn, g, "runtime", "Assigned to @b1: two").unwrap();
+    db::update_task(
+        &conn,
+        g,
+        &Upd { droid: Some("b1".into()), handoff: Some(Some("coordinator".into())), ..Default::default() },
+    )
+    .unwrap();
+
+    let o = j(&get(&s, "/api/overview"));
+    assert_eq!(o["goals_active"], 1);
+    let gs = j(&get(&s, "/api/goals"));
+    let list = gs["goals"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "plain tasks are not goals");
+    assert_eq!(list[0]["droid"], "b1");
+    assert_eq!(list[0]["handoff"], "coordinator");
+    assert_eq!(list[0]["roadmap"]["done"], 1);
+    assert_eq!(list[0]["roadmap"]["items"][1]["assignee"], "b1");
+    assert_eq!(list[0]["last_route"]["body"], "Assigned to @b1: two");
+
+    let d = j(&get(&s, "/api/task/2"));
+    let routes: Vec<&str> = d["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["route"] == true)
+        .map(|n| n["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(routes, ["Assigned to @b1: two"]);
+
+    // escalating carries the operator's reason into the trail
+    assert_eq!(post(&s, "/api/escalate", json!({"id": 1, "why": "spans repos"})).status, 200);
+    let d = j(&get(&s, "/api/task/1"));
+    assert!(
+        d["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["route"] == true && n["body"].as_str().unwrap().ends_with(": spans repos"))
+    );
+    assert_eq!(j(&get(&s, "/api/overview"))["goals_active"], 2);
+}

@@ -196,3 +196,25 @@ textarea.edit{width:100%;min-height:320px;resize:vertical;box-sizing:border-box;
 .roadmap .ck{width:1.2em;flex:none;text-align:center}
 .roadmap li.done .ck{color:var(--green)}
 .pre.doc{white-space:pre-wrap}
+
+/* goals */
+.roadmap li{align-items:center}
+.roadmap li .tx{flex:1;min-width:0}
+.roadmap li.cur{background:var(--sel);border-radius:6px;padding-left:6px;padding-right:6px;font-weight:500}
+.roadmap li.cur .ck{color:var(--blue)}
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--fg2);white-space:nowrap;flex:none}
+.chip.warn{color:var(--red)}
+.holder{display:flex;align-items:center;gap:8px;color:var(--fg2);font-size:12.5px;flex-wrap:wrap}
+.holder b{color:var(--fg);font-weight:600}
+.handoff{color:var(--purple);font-weight:500}
+.gcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px}
+.gcard{background:var(--bg2);border-radius:var(--r);padding:14px 16px;display:flex;flex-direction:column;gap:8px;border:1px solid transparent}
+.gcard.blocked{background:rgba(255,59,48,.07);border-color:rgba(255,59,48,.25)}
+.gcard .top{display:flex;gap:8px;align-items:flex-start}
+.gcard .top a{flex:1;min-width:0;font-weight:600;color:var(--fg)}
+.gcard .why{margin:0;white-space:pre-wrap;word-break:break-word;font:inherit;background:var(--bg);border-radius:8px;padding:8px 10px}
+.gcard .route{font-size:12px;color:var(--fg2)}
+.gcard .foot{display:flex;justify-content:space-between;color:var(--fg2);font-size:12px}
+.trail{list-style:none;margin:0;padding:0 0 0 12px;border-left:2px solid var(--line)}
+.trail li{padding:4px 0;display:flex;gap:10px}
+.trail li span:first-child{flex:1}
