@@ -28,8 +28,8 @@ droid new scout --workspace ~/Projects/infra \
     --heartbeat 30m --active-hours 08:00-19:00 \
     --standing "Each morning, check last night's CI on main and queue fixes for real failures."
 
-droid give scout "Find why the nightly build failed and open a fix PR"   # one-shot task
-droid goal scout "Get the flaky-test count in repo X to zero" -b @plan.md # iterates until done
+droid give scout "Find why the nightly build failed and open a fix PR"   # a task for one droid
+droid goal "Get the flaky-test count in repo X to zero" -b @plan.md       # the coordinator plans it across the crew
 droid give scout "Summarize new Datadog monitors" --at 09:00 --every 1d   # recurring
 droid ask  scout "Which k8s version is staging on?"                      # prints the answer
 droid chat scout                  # interactive Claude session as Scout; it can queue work
@@ -38,7 +38,8 @@ droid status                      # daemon, droids, what needs you, recent resul
 droid ps                          # active tasks   (droid ps -a: all, --heartbeats: include those)
 droid logs 7 -f                   # live transcript of task 7  (droid logs scout -f: everything Scout does)
 droid show 7                      # notes, runs, cost, result, session id
-droid msg 7 "use the staging cluster"   # answer a block, steer it, or reopen a finished task
+droid msg 7 "use the staging cluster"   # answer a block, steer it, or reopen it; kept in its instructions for good
+droid edit 7 ledger               # read or fix the droid's working memory for task 7 (or: instructions)
 droid cancel 7
 ```
 
@@ -47,15 +48,16 @@ droid cancel 7
 | | |
 |---|---|
 | **droid** | `~/.droids/droids/<name>/`: `persona.md` (who it is), `standing.md` (standing orders), `memory.md` (durable notes the droid maintains), `droid.toml` (model, permissions, budgets, heartbeat), `workspace/`, `runs/` (transcripts). Persona, standing orders and memory go into the system prompt on every run. |
-| **task** | One-shot. Done when the droid calls `droid done`, or automatically with its final message when the run ends. |
-| **goal** | Open-ended. Each run resumes the same Claude conversation; between runs it waits `goal_interval`. Ends on `droid done`, or pauses at the iteration or budget cap (`droid msg` extends both). |
+| **task** | Work for one named droid, which plans and does it, over as many runs as it takes. Done when every item on its roadmap is ticked or it calls `droid done`; a task with no roadmap is done when its run ends. Between runs it waits `goal_interval`. Pauses at the iteration or budget cap (`droid msg` extends both). A droid can `droid escalate` a task that turns out to need the crew. |
+| **goal** | Work for the crew. The built-in **coordinator** writes the roadmap, assigning each item to a droid (`- [ ] @scout ...`). Items run strictly one at a time, each by its droid. The coordinator only runs again when a worker blocks, fails or reports done, the plan changes, or the roadmap is complete; then it checks the result and closes the goal. |
+| **task files** | `~/.droids/tasks/<id>/instructions.md` holds the objective and every `droid msg`, never summarized; droids can't edit it. `ledger.md` is the droid's working memory: roadmap checklist, what was tried, next step. Every run is a fresh Claude session handed both files in full, so long work doesn't drift as a conversation grows. |
 | **recurring** | `--every 1d`: after each completion it's rescheduled with a fresh conversation. Combine with `--at 09:00` for "daily at 9". |
 | **heartbeat** | If `heartbeat` is set, an idle droid gets a periodic check-in, inside `active_hours` if you set them. It sees its standing orders, queue, blocked items and recent results. It can do quick checks itself and queues anything substantial with `droid give <self>`. When there's nothing to do it replies `HEARTBEAT_OK`. Heartbeats always start fresh, and can use a cheaper `heartbeat_model` and `heartbeat_budget_usd`. |
-| **run** | One `claude -p` invocation. Each droid runs one at a time, since its workspace is shared state. Up to `max_concurrent` droids run in parallel. |
+| **run** | One `claude -p` invocation, always a fresh session. Each droid runs one at a time, since its workspace is shared state. Up to `max_concurrent` droids run in parallel. |
 
 Inside a run the droid has `DROID_NAME` and `DROID_TASK_ID` set and uses `droid note`,
-`droid done`, `droid block`, `droid snooze 2h`, `droid fail`, `droid give <droid> ...` (delegate or
-queue follow-ups; the parent is recorded), `droid tasks` and `droid task show`.
+`droid done`, `droid block`, `droid snooze 2h`, `droid fail`, `droid escalate`, `droid give <droid> ...`
+(delegate or queue follow-ups; the parent is recorded), `droid goal ...`, `droid tasks` and `droid task show`.
 
 ## Managing droids
 
@@ -87,7 +89,8 @@ droid daemon log                 # tail the scheduler log
   standing orders and config.
 - **Fleet** dashboard: who is working, what needs you (with inline reply),
   per-droid cards with a 24h activity sparkline, and recent finishes.
-- **Tasks**: a filterable list and task detail (cancel, message, resume command).
+- **Tasks**: a filterable list and task detail: roadmap, instructions and ledger
+  (both editable), cancel, message, make it a goal.
 
 `droid ui --open` also opens it in your browser. For a Dock app, use your
 browser's "Add to Dock" / app mode on that URL. Light and dark mode follow the system. Editing persona or config is not in the UI.
@@ -110,7 +113,7 @@ Screenshots: `docs/ui/`.
 - **Permissions.** The default is `permission_mode = "auto"`: Claude Code's classifier approves safe actions, so nobody needs to be at the keyboard. For a tighter droid, use `dontAsk` plus an explicit `allowed_tools`. Use `bypassPermissions` only in a sandbox.
 - **Money.** `max_budget_usd` per run, `task_budget_usd` per task, `max_iterations` per goal, `heartbeat_budget_usd` per check-in. A single run is never allowed more than the task has left. A recurring task's budget applies to each occurrence. `droid status` shows spend over the last 24h.
 - **Failures.** `run_timeout` kills a stuck run. Failed runs back off (1m, 4m, 9m…) and the task fails after `max_errors` in a row. Rate limits and network errors don't count as failures, up to 8 retries in a row. After a rate limit, the task waits for the limit to reset and the whole crew holds off. After a network error, only that task retries, 2 minutes later. A daemon crash or restart kills any orphaned `claude` processes before re-queuing their tasks.
-- **Restarts.** `droid daemon stop`, a crash, or a reboot puts in-flight tasks back in the queue without counting the run. They resume the same conversation.
+- **Restarts.** `droid daemon stop`, a crash, or a reboot puts in-flight tasks back in the queue without counting the run. The next run starts fresh from the task's instructions and ledger.
 - **Visibility.** You get macOS notifications when a task is blocked, failed or done. Configure them in `~/.droids/config.toml`, including `notify_command` for Slack or ntfy hooks:
 
 ```toml
@@ -121,7 +124,7 @@ notify_command = "curl -s -d \"$DROID_NAME #$DROID_TASK_ID $DROID_EVENT: $DROID_
 retention = "30d"
 ```
 
-- **Inspect or take over.** `droid show <id>` prints `claude --resume <session>`, so you can open any droid conversation interactively.
+- **Inspect or take over.** `droid show <id>` prints `claude --resume <session>` for the task's last run, so you can open that conversation interactively.
 
 ## Cost of heartbeats
 

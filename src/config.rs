@@ -151,12 +151,12 @@ pub struct DroidConfig {
     pub workspace: String,
     /// per run (claude --max-budget-usd)
     pub max_budget_usd: f64,
-    /// cumulative per task; a goal pauses when exceeded
+    /// cumulative per task; the task pauses when exceeded
     pub task_budget_usd: f64,
     pub run_timeout: i64,
-    /// pause between goal iterations
+    /// pause between runs of a task that isn't finished yet
     pub goal_interval: i64,
-    /// default cap for goals
+    /// default cap on runs per task
     pub max_iterations: i64,
     /// consecutive failed runs before a task fails
     pub max_errors: i64,
@@ -412,8 +412,8 @@ workspace = "{workspace}"      # working dir; empty = ~/.droids/droids/{name}/wo
 max_budget_usd = 5.0           # hard cap per run
 task_budget_usd = 25.0         # cumulative cap per task/goal
 run_timeout = "1h"             # kill a run after this long
-goal_interval = "5m"           # pause between iterations of a goal
-max_iterations = 50            # default iteration cap for goals
+goal_interval = "5m"           # pause between runs of an unfinished task
+max_iterations = 50            # default cap on runs per task
 max_errors = 3                 # consecutive failed runs before a task fails
 
 # Heartbeat: a periodic, cheap check-in while the droid is idle. It reviews
@@ -442,6 +442,42 @@ small verified steps over large speculative ones.
 - Otherwise make a sensible decision, record it in a note, and keep going.
 "
     )
+}
+
+const COORDINATOR_PERSONA: &str = "# coordinator
+
+You are the coordinator, the crew's dispatcher. You never do the work yourself. You turn a
+goal into a short roadmap of concrete items, give each item to the droid best suited to it,
+and step back in only when something needs a decision: an item is blocked or failed, the
+plan has to change, or the roadmap is complete.
+
+## Style
+- Plan in small, verifiable items, each one droid's job.
+- Assign by persona and workspace. If no droid fits, block and ask the operator.
+- When the roadmap is done, check the result against the operator's instructions before
+  you call it done.
+";
+
+/// The built-in coordinator droid: created once, never removed. Its persona and config
+/// are the operator's to edit afterwards.
+pub fn seed_coordinator(ctx: &Ctx) -> std::io::Result<()> {
+    let name = crate::ledger::COORDINATOR;
+    let d = ctx.droid_dir(name);
+    if d.join("droid.toml").exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(d.join("workspace"))?;
+    fs::create_dir_all(d.join("runs"))?;
+    // A dispatcher: it reads, edits the goal's ledger (allowed per run) and uses `droid`.
+    let toml = default_toml(name, "", "dontAsk", "", "", "").replace(
+        "allowed_tools = []             # e.g.",
+        "allowed_tools = [\"Read\", \"Glob\", \"Grep\"]  # dispatcher only; e.g.",
+    );
+    fs::write(d.join("persona.md"), COORDINATOR_PERSONA)?;
+    fs::write(d.join("memory.md"), format!("# {name} memory\n"))?;
+    fs::write(d.join("standing.md"), default_standing(name))?;
+    // droid.toml last: it is what marks the droid as existing
+    fs::write(d.join("droid.toml"), toml)
 }
 
 pub fn default_standing(name: &str) -> String {
@@ -496,6 +532,17 @@ mod tests {
         assert_eq!(parse_at("2026-12-18 09:30", now).unwrap(), ts(2026, 12, 18, 9, 30));
         assert!(parse_at("tomorrow", now).is_err());
         assert!(parse_at("24:00", now).is_err());
+    }
+
+    #[test]
+    fn coordinator_template_is_valid() {
+        let t = default_toml("coordinator", "", "dontAsk", "", "", "").replace(
+            "allowed_tools = []             # e.g.",
+            "allowed_tools = [\"Read\", \"Glob\", \"Grep\"]  # dispatcher only; e.g.",
+        );
+        let cfg = parse_config("coordinator", PathBuf::from("/x"), &t, false).unwrap();
+        assert_eq!(cfg.allowed_tools, ["Read", "Glob", "Grep"]);
+        assert_eq!(cfg.permission_mode, "dontAsk");
     }
 
     #[test]

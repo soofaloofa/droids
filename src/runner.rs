@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use crate::config::{self, DroidConfig, fmt_duration};
 use crate::db::{self, Task, Upd};
+use crate::ledger::{self, COORDINATOR, Roadmap};
 use crate::notify;
 use crate::paths::{Ctx, expand_tilde};
 use crate::prompts;
@@ -85,17 +86,24 @@ pub fn run_budget(cfg: &DroidConfig, task: Option<&Task>, heartbeat: bool) -> f6
     budget
 }
 
-pub fn build_command(
-    ctx: &Ctx,
-    cfg: &DroidConfig,
-    prompt: &str,
-    session_id: Option<&str>,
-    heartbeat: bool,
-    task: Option<&Task>,
-) -> Vec<String> {
+/// A Claude Code permission rule path for an absolute filesystem path (`//abs/path`).
+fn rule_path(p: &Path) -> String {
+    format!("/{}", p.display())
+}
+
+/// Every run is a fresh session: there is no `--resume`. The task's files are its memory.
+pub fn build_command(ctx: &Ctx, cfg: &DroidConfig, prompt: &str, heartbeat: bool, task: Option<&Task>) -> Vec<String> {
     let claude = ctx.which("claude").map_or("claude".into(), |p| p.to_string_lossy().into_owned());
     let mut allowed = vec![DROID_TOOL.to_string()];
     allowed.extend(cfg.allowed_tools.iter().cloned());
+    let mut denied = cfg.disallowed_tools.clone();
+    let mut dirs = vec![cfg.dir.to_string_lossy().into_owned()];
+    if let Some(t) = task.filter(|t| t.kind != "heartbeat") {
+        // the ledger is the droid's to edit; instructions.md is the operator's (also mode 0444)
+        allowed.push(format!("Edit({})", rule_path(&ledger::ledger_path(ctx, t.id))));
+        denied.push(format!("Edit({})", rule_path(&ledger::instructions_path(ctx, t.id))));
+        dirs.push(ledger::task_dir(ctx, t.id).to_string_lossy().into_owned());
+    }
     let mut cmd: Vec<String> = vec![
         claude,
         "-p".into(),
@@ -110,9 +118,6 @@ pub fn build_command(
         "--allowedTools".into(),
         allowed.join(","),
     ];
-    if let Some(s) = session_id {
-        cmd.extend(["--resume".into(), s.into()]);
-    }
     let model = if heartbeat && !cfg.heartbeat_model.is_empty() { &cfg.heartbeat_model } else { &cfg.model };
     if !model.is_empty() {
         cmd.extend(["--model".into(), model.clone()]);
@@ -124,11 +129,10 @@ pub fn build_command(
     if budget != 0.0 {
         cmd.extend(["--max-budget-usd".into(), format!("{budget:.2}")]);
     }
-    if !cfg.disallowed_tools.is_empty() {
-        cmd.extend(["--disallowedTools".into(), cfg.disallowed_tools.join(",")]);
+    if !denied.is_empty() {
+        cmd.extend(["--disallowedTools".into(), denied.join(",")]);
     }
-    let dir = cfg.dir.to_string_lossy().into_owned();
-    for d in std::iter::once(&dir).chain(&cfg.add_dirs) {
+    for d in dirs.iter().chain(&cfg.add_dirs) {
         cmd.extend(["--add-dir".into(), expand_tilde(d).to_string_lossy().into_owned()]);
     }
     cmd.extend(cfg.extra_args.iter().cloned());
@@ -175,25 +179,33 @@ pub fn execute(ctx: &Ctx, conn: &Connection, task: &Task, shutdown: &AtomicBool)
         return Ok(None);
     }
     if let Some(cap) = task.max_iterations.filter(|c| *c != 0)
-        && task.kind == "goal"
+        && !heartbeat
         && task.iterations >= cap
     {
         pause(ctx, conn, task, &format!("iteration cap ({cap}) reached"))?;
         return Ok(None);
     }
 
-    let session_id = if heartbeat { None } else { task.session_id.clone() };
-    let resumed = session_id.is_some();
+    let before = if heartbeat {
+        None
+    } else {
+        let earlier = db::notes(conn, task.id, 1000)?
+            .into_iter()
+            .filter(|n| n.author == "operator")
+            .map(|n| (n.created_at, n.body))
+            .collect::<Vec<_>>();
+        ledger::ensure_files(ctx, task, &earlier)?;
+        Some(ledger::read_ledger(ctx, task.id))
+    };
     let iteration = task.iterations + 1;
     let log_path = runs_dir.join(format!("{:05}-{iteration:03}-{}.jsonl", task.id, db::now() as i64));
     let run_id = db::start_run(conn, task.id, &cfg.name, iteration, &log_path.to_string_lossy())?;
-    let prompt = prompts::run_prompt(conn, task, resumed, &cfg)?;
-    let cmd = build_command(ctx, &cfg, &prompt, session_id.as_deref(), heartbeat, Some(task));
+    let prompt = prompts::run_prompt(ctx, conn, task, &cfg)?;
+    let cmd = build_command(ctx, &cfg, &prompt, heartbeat, Some(task));
 
-    log::info!(target: TARGET, "run {run_id}: droid={} task=#{} ({}) iter={iteration} resume={resumed}",
-               cfg.name, task.id, task.kind);
+    log::info!(target: TARGET, "run {run_id}: droid={} task=#{} ({}) iter={iteration}", cfg.name, task.id, task.kind);
     let out = spawn(ctx, conn, &cmd, &prompt, &cfg, task.id, run_id, &log_path, shutdown)?;
-    finalize(ctx, conn, &cfg, task.id, run_id, &out, resumed)?;
+    finalize(ctx, conn, &cfg, task.id, run_id, &out, before.as_deref())?;
     Ok(Some(out))
 }
 
@@ -452,11 +464,75 @@ fn notify_task(ctx: &Ctx, task: &Task, event: &str, message: &str) {
     notify::send(ctx, event, &task.droid, task.id, &task.title, message);
 }
 
+/// Where an unfinished goal goes after a clean run, judged from its roadmap.
+struct Route {
+    status: &'static str,
+    droid: Option<String>,
+    not_before: f64,
+    note: Option<String>,
+    result: Option<String>,
+}
+
+impl Route {
+    fn to(droid: &str, after: f64, note: Option<String>) -> Route {
+        Route { status: "pending", droid: Some(droid.into()), not_before: db::now() + after, note, result: None }
+    }
+
+    fn block(reason: String) -> Route {
+        Route { status: "blocked", droid: None, not_before: 0.0, note: None, result: Some(reason) }
+    }
+}
+
+fn can_take_work(ctx: &Ctx, droid: &str) -> bool {
+    droid != COORDINATOR && config::load(ctx, droid, false).is_ok()
+}
+
+/// Goals are serial: the next unticked item's `@droid` runs next. The coordinator only
+/// runs to plan, and again when the plan changes or the roadmap is complete.
+fn route_goal(ctx: &Ctx, cfg: &DroidConfig, out: &Outcome, before: &Roadmap, after: &Roadmap) -> Route {
+    if cfg.name == COORDINATOR {
+        if after.is_empty() {
+            return Route::block("the coordinator ended without writing a roadmap".into());
+        }
+        if after.complete() {
+            return Route {
+                status: "done",
+                droid: None,
+                not_before: 0.0,
+                note: None,
+                result: Some(out.result.clone()),
+            };
+        }
+        let next = after.next().expect("incomplete roadmap has a next item");
+        return match next.assignee.as_deref() {
+            None => Route::block(format!("the next roadmap item names no droid: {}", next.text)),
+            Some(d) if !can_take_work(ctx, d) => {
+                Route::block(format!("the next roadmap item is assigned to @{d}, which cannot take work"))
+            }
+            Some(d) => Route::to(d, 0.0, Some(format!("Assigned to @{d}: {}", next.text))),
+        };
+    }
+    let back = |why: &str| Route::to(COORDINATOR, 0.0, Some(format!("Back to the coordinator: {why}.")));
+    if after.structure() != before.structure() {
+        return back(&format!("@{} changed the roadmap", cfg.name));
+    }
+    if after.complete() {
+        return back("every roadmap item is ticked");
+    }
+    match after.next().and_then(|i| i.assignee.clone()) {
+        Some(d) if d == cfg.name => Route::to(&d, cfg.goal_interval as f64, None),
+        Some(d) if can_take_work(ctx, &d) => Route::to(&d, 0.0, Some(format!("Next item to @{d}."))),
+        Some(d) => back(&format!("the next item is assigned to @{d}, which cannot take work")),
+        None => back("the next item names no droid"),
+    }
+}
+
 /// Apply a finished run to its task.
 ///
 /// The droid may already have settled the task mid-run (`droid done/block/fail/snooze`),
 /// so the task's current status wins over anything inferred from the run, and settled
 /// tasks always go through the same notify / recurring / unread-message handling.
+/// `ledger_before` is the ledger as the run started (None for heartbeats).
 pub fn finalize(
     ctx: &Ctx,
     conn: &Connection,
@@ -464,7 +540,7 @@ pub fn finalize(
     task_id: i64,
     run_id: i64,
     out: &Outcome,
-    resumed: bool,
+    ledger_before: Option<&str>,
 ) -> Result<()> {
     let task = db::get_task(conn, task_id)?;
     let run_status = if out.ok {
@@ -485,7 +561,14 @@ pub fn finalize(
     let cost = task.cost_usd + out.cost;
     let mut upd = Upd { cost_usd: Some(cost), ..Default::default() };
     if kind != "heartbeat" {
+        // kept only so the operator can open the last conversation; runs never resume it
         upd.session_id = Some(out.session_id.clone().or_else(|| task.session_id.clone()));
+    }
+    // A worker on a goal blocked, failed, finished its item or escalated mid-run.
+    let handoff = task.handoff.clone().filter(|_| status == "running");
+    if let Some(to) = &handoff {
+        upd.droid = Some(to.clone());
+        upd.handoff = Some(None);
     }
     // A run interrupted by infrastructure (shutdown, rate limit, network) is redone later
     // without counting it, unless retries keep failing.
@@ -531,14 +614,18 @@ pub fn finalize(
         errors += 1;
         upd.errors = Some(errors);
         db::add_note(conn, task_id, "runtime", &format!("Run {run_id} failed: {}", head(&out.error, 500)))?;
-        if resumed && out.session_id.is_none() {
-            upd.session_id = Some(None); // resume itself probably failed; start fresh
-        }
     }
+
+    let ledger_after = if kind == "heartbeat" { String::new() } else { ledger::read_ledger(ctx, task_id) };
+    let roadmap = Roadmap::parse(&ledger_after);
 
     // --- the run left the task open: decide what happens next ---
     if status == "running" {
-        if !out.ok {
+        let mut continues = false;
+        if handoff.is_some() {
+            status = "pending".into();
+            upd.not_before = Some(0.0);
+        } else if !out.ok {
             if kind == "heartbeat" || errors >= cfg.max_errors {
                 status = "failed".into();
                 upd.result = Some(Some(head(&out.error, 4000).into()));
@@ -546,18 +633,49 @@ pub fn finalize(
                 status = "pending".into();
                 upd.not_before = Some(db::now() + 60.0 * (errors * errors) as f64);
             }
-        } else if kind == "task" || kind == "heartbeat" {
+        } else if kind == "goal" {
+            let before = Roadmap::parse(ledger_before.unwrap_or(""));
+            let r = route_goal(ctx, cfg, out, &before, &roadmap);
+            status = r.status.into();
+            continues = r.status == "pending" && r.droid.as_deref() == Some(cfg.name.as_str());
+            if let Some(d) = r.droid {
+                upd.droid = Some(d);
+            }
+            if r.status == "pending" {
+                upd.not_before = Some(r.not_before);
+            }
+            if let Some(n) = r.note {
+                db::add_note(conn, task_id, "runtime", &n)?;
+            }
+            if let Some(res) = r.result {
+                upd.result = Some(Some(res));
+            }
+            if r.status == "blocked" {
+                let reason = upd.result.clone().flatten().unwrap_or_default();
+                db::add_note(
+                    conn,
+                    task_id,
+                    "runtime",
+                    &format!("Paused: {reason}. `droid msg {task_id} ...` replies to the coordinator."),
+                )?;
+            }
+        } else if kind == "heartbeat" || roadmap.is_empty() || roadmap.complete() {
+            // no checklist: a one-sitting task, done with its final message
             status = "done".into();
             upd.result = Some(Some(out.result.clone()));
         } else {
             status = "pending".into();
             upd.not_before = Some(db::now() + cfg.goal_interval as f64);
+            continues = true;
+        }
+        if continues && ledger_before == Some(ledger_after.as_str()) {
+            db::add_note(conn, task_id, "runtime", &format!("Run {run_id} ended without updating ledger.md."))?;
         }
         upd.status = Some(status.clone());
     }
 
-    // --- goals pause at their caps, whether they ended the run or snoozed ---
-    if kind == "goal" && status == "pending" {
+    // --- open tasks pause at their caps, whether they ended the run or snoozed ---
+    if kind != "heartbeat" && status == "pending" {
         let reason = match task.max_iterations.filter(|c| *c != 0) {
             Some(cap) if iterations >= cap => Some(format!("iteration cap ({cap}) reached")),
             _ if cost >= task_budget(cfg, &task) => Some("task budget exhausted".to_string()),
@@ -598,6 +716,9 @@ pub fn finalize(
         db::add_note(conn, task_id, "runtime", &format!("Reopened ({status}) to read a new operator message."))?;
         upd.status = Some("pending".into());
         upd.not_before = Some(0.0);
+        if kind == "goal" {
+            upd.droid = Some(COORDINATOR.into());
+        }
         db::update_task(conn, task_id, &upd)?;
         return Ok(());
     }
@@ -613,6 +734,7 @@ pub fn finalize(
         upd.session_id = Some(None);
         upd.iterations = Some(0);
         upd.cost_usd = Some(0.0);
+        ledger::reset_ledger(ctx, &task)?;
     }
     db::update_task(conn, task_id, &upd)?;
     if let Some(event) = event {

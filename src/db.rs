@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     droid         TEXT NOT NULL,
     title         TEXT NOT NULL,
     body          TEXT NOT NULL DEFAULT '',
-    kind          TEXT NOT NULL DEFAULT 'task',      -- task | goal | heartbeat
+    kind          TEXT NOT NULL DEFAULT 'task',      -- task | goal (coordinator-run) | heartbeat
     status        TEXT NOT NULL DEFAULT 'pending',   -- pending|running|done|failed|blocked|cancelled
     priority      INTEGER NOT NULL DEFAULT 0,
     not_before    REAL NOT NULL DEFAULT 0,
@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     session_id    TEXT,
     result        TEXT,
     parent_id     INTEGER,
+    handoff       TEXT,                              -- set mid-run: hand the task to the coordinator when the run ends
     created_by    TEXT NOT NULL DEFAULT 'operator',
     created_at    REAL NOT NULL,
     updated_at    REAL NOT NULL
@@ -71,8 +72,14 @@ CREATE TABLE IF NOT EXISTS messages (
 ";
 
 /// Columns added after the first release: (table, column, ddl)
-const ADDED_COLUMNS: &[(&str, &str, &str)] =
-    &[("tasks", "budget_usd", "REAL"), ("tasks", "retries", "INTEGER NOT NULL DEFAULT 0")];
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("tasks", "budget_usd", "REAL"),
+    ("tasks", "retries", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "handoff", "TEXT"),
+];
+
+/// Bumped when stored data (not just columns) changes meaning; see `migrate`.
+const DATA_VERSION: i64 = 1;
 
 pub fn connect(ctx: &Ctx) -> Result<Connection> {
     fs::create_dir_all(&ctx.home)?;
@@ -91,6 +98,15 @@ fn migrate(conn: &Connection) -> Result<()> {
         if !cols.iter().any(|c| c == col) {
             conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ddl}"), [])?;
         }
+    }
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 1 {
+        // A goal used to be one droid iterating on a resumed conversation. That is now
+        // simply a task; `goal` means coordinator-planned work.
+        conn.execute("UPDATE tasks SET kind='task' WHERE kind='goal'", [])?;
+    }
+    if version < DATA_VERSION {
+        conn.execute_batch(&format!("PRAGMA user_version={DATA_VERSION}"))?;
     }
     Ok(())
 }
@@ -121,6 +137,7 @@ pub struct Task {
     pub session_id: Option<String>,
     pub result: Option<String>,
     pub parent_id: Option<i64>,
+    pub handoff: Option<String>,
     pub created_by: String,
     pub created_at: f64,
     pub updated_at: f64,
@@ -147,6 +164,8 @@ impl Task {
             session_id: r.get("session_id")?,
             result: r.get("result")?,
             parent_id: r.get("parent_id")?,
+            // absent on a read-only connection to a database not yet migrated
+            handoff: r.get("handoff").unwrap_or(None),
             created_by: r.get("created_by")?,
             created_at: r.get("created_at")?,
             updated_at: r.get("updated_at")?,
@@ -292,6 +311,9 @@ pub fn get_task(conn: &Connection, id: i64) -> Result<Option<Task>> {
 /// A partial update of a task row; `None` leaves a column alone.
 #[derive(Debug, Clone, Default)]
 pub struct Upd {
+    pub droid: Option<String>,
+    pub kind: Option<String>,
+    pub handoff: Option<Option<String>>,
     pub status: Option<String>,
     pub not_before: Option<f64>,
     pub max_iterations: Option<Option<i64>>,
@@ -311,6 +333,15 @@ impl Upd {
 
     fn columns(&self) -> Vec<(&'static str, Value)> {
         let mut c: Vec<(&'static str, Value)> = vec![];
+        if let Some(v) = &self.droid {
+            c.push(("droid", v.clone().into()));
+        }
+        if let Some(v) = &self.kind {
+            c.push(("kind", v.clone().into()));
+        }
+        if let Some(v) = &self.handoff {
+            c.push(("handoff", v.clone().into()));
+        }
         if let Some(v) = &self.status {
             c.push(("status", v.clone().into()));
         }

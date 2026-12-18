@@ -9,6 +9,7 @@ pub mod cli;
 pub mod config;
 pub mod daemon;
 pub mod db;
+pub mod ledger;
 pub mod notify;
 pub mod paths;
 pub mod prompts;

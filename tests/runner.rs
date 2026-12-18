@@ -47,18 +47,18 @@ fn droid_done_via_cli() {
 }
 
 #[test]
-fn goal_iterates_and_resumes_session() {
+fn unfinished_roadmap_keeps_a_task_going_until_the_cap() {
     let h = Home::new();
-    h.set_mode("plain", &[("goal_interval", "\"0s\"")]);
-    h.cli(&["goal", "b1", "keep going", "--max-iterations", "2"]);
+    h.set_mode("plan", &[("goal_interval", "\"0s\"")]);
+    h.cli(&["give", "b1", "keep going", "--max-iterations", "2"]);
     let t = h.run_once("b1");
-    assert_eq!(t.status, "pending");
-    assert!(t.session_id.is_some());
+    assert_eq!(t.status, "pending"); // two unticked items
     assert!(h.events().is_empty());
+    h.set_mode("plain", &[("goal_interval", "\"0s\"")]);
     let t2 = h.run_once("b1");
     assert_eq!(t2.status, "blocked");
     assert!(t2.result_str().contains("iteration cap"));
-    assert_eq!(h.calls()[1].arg("--resume"), t.session_id.as_deref());
+    assert_eq!(h.calls()[1].arg("--resume"), None, "every run is a fresh session");
     assert_eq!(h.events().last().unwrap(), "blocked");
     // an operator message reopens it and extends the cap
     h.cli(&["msg", &t.id.to_string(), "carry", "on"]);
@@ -119,11 +119,12 @@ fn recurring_task_reschedules_fresh() {
 }
 
 #[test]
-fn budget_blocks_goal() {
+fn budget_blocks_unfinished_task() {
     let h = Home::new();
-    h.set_mode("plain", &[("goal_interval", "\"0s\""), ("task_budget_usd", "0.6")]);
-    h.cli(&["goal", "b1", "pricey"]);
+    h.set_mode("plan", &[("goal_interval", "\"0s\""), ("task_budget_usd", "0.6")]);
+    h.cli(&["give", "b1", "pricey"]);
     assert_eq!(h.run_once("b1").status, "pending"); // $0.50 spent
+    h.set_mode("plain", &[("goal_interval", "\"0s\""), ("task_budget_usd", "0.6")]);
     assert_eq!(h.run_once("b1").status, "blocked"); // $1.00 >= $0.60
 }
 
@@ -232,10 +233,10 @@ fn recurring_cost_is_per_occurrence() {
 }
 
 #[test]
-fn snoozing_goal_still_hits_iteration_cap() {
+fn snoozing_task_still_hits_iteration_cap() {
     let h = Home::new();
     h.set_mode("snooze", &[]);
-    h.cli(&["goal", "b1", "snoozer", "--max-iterations", "2"]);
+    h.cli(&["give", "b1", "snoozer", "--max-iterations", "2"]);
     assert_eq!(h.run_once("b1").status, "pending");
     db::update_task(&h.conn(), 1, &Upd { not_before: Some(0.0), ..Default::default() }).unwrap();
     let t = h.run_once("b1");
@@ -297,7 +298,7 @@ fn bare_done_keeps_final_message() {
     assert_eq!(h.cli_as(&h.as_droid("b1", &task.id.to_string()), &["done"]), 0);
     let run_id = db::start_run(&conn, task.id, "b1", 1, "/dev/null").unwrap();
     let cfg = config::load(&h.ctx, "b1", false).unwrap();
-    runner::finalize(&h.ctx, &conn, &cfg, task.id, run_id, &Outcome::ok("the answer is 4"), false).unwrap();
+    runner::finalize(&h.ctx, &conn, &cfg, task.id, run_id, &Outcome::ok("the answer is 4"), None).unwrap();
     assert_eq!(h.task(task.id).result.as_deref(), Some("the answer is 4"));
 }
 
@@ -393,7 +394,8 @@ fn views_render_without_errors() {
     h.set_mode("done", &[("heartbeat", "\"30m\"")]);
     h.cli(&["give", "b1", "hello", "--body", "details"]);
     h.run_once("b1");
-    h.cli(&["goal", "b1", "later", "--after", "1h", "--every", "1d"]);
+    h.cli(&["give", "b1", "later", "--after", "1h", "--every", "1d"]);
+    h.cli(&["goal", "crew work", "--after", "1h"]);
     for args in [
         &["list"][..],
         &["ps", "-a"],
@@ -401,6 +403,7 @@ fn views_render_without_errors() {
         &["show", "b1"],
         &["show", "#1"],
         &["task", "show", "1"],
+        &["task", "show", "3"],
         &["logs", "1"],
         &["logs", "b1", "--all-runs"],
         &["logs", "1", "-f"],
