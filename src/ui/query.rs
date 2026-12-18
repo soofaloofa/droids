@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::config;
 use crate::daemon;
 use crate::db::{self, Run, Task};
+use crate::ledger::{self, Roadmap};
 use crate::paths::{Ctx, valid_name};
 use crate::render;
 
@@ -175,6 +176,16 @@ pub fn task_json(t: &Task) -> Value {
         "cost_usd": t.cost_usd, "budget_usd": t.budget_usd, "session_id": t.session_id,
         "result": t.result, "parent_id": t.parent_id, "created_by": t.created_by,
         "created_at": t.created_at, "updated_at": t.updated_at,
+    })
+}
+
+/// A task's roadmap (the ledger's checklist) as JSON.
+pub fn roadmap_json(ctx: &Ctx, id: i64) -> Value {
+    let rm = Roadmap::parse(&ledger::read_ledger(ctx, id));
+    json!({
+        "done": rm.done_count(), "total": rm.items.len(),
+        "next": rm.next().map(|i| i.text.clone()),
+        "items": rm.items.iter().map(|i| json!({"done": i.done, "text": i.text, "assignee": i.assignee})).collect::<Vec<_>>(),
     })
 }
 
@@ -369,6 +380,8 @@ pub fn task_detail(ctx: &Ctx, conn: Option<&Connection>, id: i64) -> Result<Opti
         "runs": runs.iter().map(run_json).collect::<Vec<_>>(),
         "children": children.iter().map(mini).collect::<Vec<_>>(),
         "parent": parent.as_ref().map(mini), "resume_cmd": resume,
+        "instructions": ledger::read_instructions(ctx, id), "ledger": ledger::read_ledger(ctx, id),
+        "roadmap": roadmap_json(ctx, id),
         "live_run": runs.iter().rev().find(|r| r.status == "running").map(|r| r.id),
     })))
 }
@@ -389,6 +402,16 @@ pub fn droid_detail(ctx: &Ctx, conn: Option<&Connection>, name: &str) -> Result<
     v["tasks"] =
         tasks(conn, &TaskFilter { droid: Some(name.into()), status: StatusSel::All, ..Default::default() })?["tasks"]
             .take();
+    // roadmap progress of the droid's open tasks, by id
+    let mut roadmaps = serde_json::Map::new();
+    for t in v["tasks"].as_array().into_iter().flatten() {
+        if let (Some(id), Some(st)) = (t["id"].as_i64(), t["status"].as_str())
+            && matches!(st, "pending" | "running" | "blocked")
+        {
+            roadmaps.insert(id.to_string(), roadmap_json(ctx, id));
+        }
+    }
+    v["roadmaps"] = roadmaps.into();
     Ok(Some(v))
 }
 

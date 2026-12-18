@@ -22,6 +22,7 @@ use crate::actions;
 use crate::config::{self, ConfigError, PERMISSION_MODES, fmt_duration};
 use crate::daemon;
 use crate::db::{self, Run, Task, Upd};
+use crate::ledger::{self, COORDINATOR, Roadmap};
 use crate::paths::{Ctx, expand_tilde, valid_name};
 use crate::prompts;
 use crate::render::{self, PAL};
@@ -167,7 +168,7 @@ struct Cli {
     cmd: Cmd,
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 struct TaskOpts {
     droid: String,
     title: String,
@@ -188,6 +189,32 @@ struct TaskOpts {
     #[arg(long)]
     max_iterations: Option<i64>,
     /// USD cap for this task
+    #[arg(long)]
+    budget: Option<f64>,
+    /// follow the logs until it finishes
+    #[arg(short, long)]
+    wait: bool,
+}
+
+/// A goal: the coordinator plans it and assigns each item to a droid.
+#[derive(Args)]
+struct GoalOpts {
+    title: String,
+    /// details: text, @file, or - for stdin
+    #[arg(short, long)]
+    body: Option<String>,
+    /// delay start, e.g. 30m
+    #[arg(long)]
+    after: Option<String>,
+    /// start at HH:MM (next occurrence) or 'YYYY-MM-DD HH:MM'
+    #[arg(long)]
+    at: Option<String>,
+    #[arg(short, long, default_value_t = 0, allow_negative_numbers = true)]
+    priority: i64,
+    /// cap on runs, across every droid that works on it
+    #[arg(long)]
+    max_iterations: Option<i64>,
+    /// USD cap for the whole goal
     #[arg(long)]
     budget: Option<f64>,
     /// follow the logs until it finishes
@@ -232,11 +259,13 @@ enum Cmd {
     List,
     /// show a droid (or a task, given an id)
     Show { name: String },
-    /// edit a droid's persona, config, standing orders or memory
+    /// edit a droid's persona, config, standing orders or memory, or a task's instructions or ledger
     Edit {
+        #[arg(value_name = "droid|id")]
         name: String,
-        #[arg(default_value = "persona", value_parser = ["persona", "config", "standing", "memory"])]
-        what: String,
+        /// droid: persona (default), config, standing, memory; task: instructions (default), ledger
+        #[arg(value_parser = ["persona", "config", "standing", "memory", "instructions", "ledger"])]
+        what: Option<String>,
     },
     /// delete a droid (moved to ~/.droids/trash)
     Rm {
@@ -272,18 +301,15 @@ enum Cmd {
         claude_args: Vec<String>,
     },
 
-    /// give a droid a task
+    /// give a droid a task (it plans and works it, over as many runs as it takes)
     Give {
         #[command(flatten)]
         opts: TaskOpts,
-        /// make it a goal
-        #[arg(short, long)]
-        goal: bool,
     },
-    /// give a droid an open-ended goal (iterates until done)
+    /// give the crew a goal: the coordinator plans it and assigns each item to a droid
     Goal {
         #[command(flatten)]
-        opts: TaskOpts,
+        opts: GoalOpts,
     },
     /// ask a droid something now and print the answer
     Ask {
@@ -397,6 +423,12 @@ enum Cmd {
         #[command(flatten)]
         r: Report,
     },
+    /// (droid) hand the current task to the coordinator to plan as a goal
+    Escalate {
+        text: Option<String>,
+        #[command(flatten)]
+        r: Report,
+    },
     /// (droid) give up on the current task
     Fail {
         text: String,
@@ -449,15 +481,29 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
         }
         Cmd::List => cmd_list(ctx),
         Cmd::Show { name } => cmd_show(ctx, &name),
-        Cmd::Edit { name, what } => cmd_edit(ctx, &name, &what),
+        Cmd::Edit { name, what } => cmd_edit(ctx, &name, what.as_deref()),
         Cmd::Rm { name, yes } => cmd_rm(ctx, &name, yes),
         Cmd::Pause { names } => cmd_pause(ctx, &names, true),
         Cmd::Resume { names } => cmd_pause(ctx, &names, false),
         Cmd::Standing { name, order } => cmd_standing(ctx, &name, &order),
         Cmd::Heartbeat { name, wait } => cmd_heartbeat(ctx, &name, wait),
         Cmd::Chat { name, resume, claude_args } => cmd_chat(ctx, &name, resume, claude_args),
-        Cmd::Give { opts, goal } => cmd_give(ctx, &opts, goal, false),
-        Cmd::Goal { opts } => cmd_give(ctx, &opts, true, false),
+        Cmd::Give { opts } => cmd_give(ctx, &opts, false, false),
+        Cmd::Goal { opts: g } => {
+            let opts = TaskOpts {
+                droid: COORDINATOR.into(),
+                title: g.title,
+                body: g.body,
+                after: g.after,
+                at: g.at,
+                every: None,
+                priority: g.priority,
+                max_iterations: g.max_iterations,
+                budget: g.budget,
+                wait: g.wait,
+            };
+            cmd_give(ctx, &opts, true, false)
+        }
         Cmd::Ask { droid, title, body, budget } => {
             if daemon::running_pid(ctx).is_none() {
                 return die("the daemon isn't running: `droid daemon start`");
@@ -490,6 +536,12 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
         Cmd::Done { text, r } => report(ctx, r.task, Some("done"), "done", true, text, Upd::default()),
         Cmd::Block { text, r } => report(ctx, r.task, Some("blocked"), "blocked", true, Some(text), Upd::default()),
         Cmd::Fail { text, r } => report(ctx, r.task, Some("failed"), "failed", true, Some(text), Upd::default()),
+        Cmd::Escalate { text, r } => {
+            let tid = current_task(ctx, r.task)?;
+            actions::escalate(ctx, tid, text.as_deref().unwrap_or(""))?;
+            println!("#{tid}: escalated to the {COORDINATOR} (it will plan it as a goal)");
+            Ok(0)
+        }
         Cmd::Snooze { duration, text, r } => {
             let secs = config::parse_duration(&duration)?;
             let label = format!("snoozed {}", fmt_duration(secs as f64));
@@ -515,6 +567,9 @@ fn cmd_new(
 ) -> Result<i32> {
     if !valid_name(name) {
         return die("droid names are lowercase letters, digits, - and _ (max 32), starting with a letter");
+    }
+    if name == COORDINATOR {
+        return die(format!("{COORDINATOR} is the built-in droid that plans goals; pick another name"));
     }
     let d = ctx.droid_dir(name);
     if d.join("droid.toml").exists() {
@@ -672,7 +727,40 @@ fn open_editor(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_edit(ctx: &Ctx, name: &str, what: &str) -> Result<i32> {
+/// `droid edit <id> [instructions|ledger]`. instructions.md stays read-only to droids.
+fn edit_task_file(ctx: &Ctx, id: i64, what: Option<&str>) -> Result<i32> {
+    let conn = db::connect(ctx)?;
+    let t = task_or_die(&conn, id)?;
+    if t.kind == "heartbeat" {
+        return die("heartbeats have no task files");
+    }
+    ledger::ensure_files(ctx, &t, &[])?;
+    match what.unwrap_or("instructions") {
+        "ledger" => open_editor(&ledger::ledger_path(ctx, id))?,
+        "instructions" => {
+            let path = ledger::instructions_path(ctx, id);
+            // edit a writable copy, then put it back read-only
+            let tmp = ledger::task_dir(ctx, id).join(".instructions.edit.md");
+            fs::write(&tmp, ledger::read_instructions(ctx, id))?;
+            open_editor(&tmp)?;
+            let text = fs::read_to_string(&tmp)?;
+            let _ = fs::remove_file(&tmp);
+            ledger::write_instructions(ctx, id, &text)?;
+            println!("saved {}", path.display());
+        }
+        w => return die(format!("a task has instructions and a ledger, not {w}")),
+    }
+    Ok(0)
+}
+
+fn cmd_edit(ctx: &Ctx, name: &str, what: Option<&str>) -> Result<i32> {
+    if let Some(id) = parse_id(name) {
+        return edit_task_file(ctx, id, what);
+    }
+    let what = what.unwrap_or("persona");
+    if matches!(what, "instructions" | "ledger") {
+        return die(format!("{what} belongs to a task: droid edit <task id> {what}"));
+    }
     let cfg = config::load(ctx, name, false)?;
     let file = match what {
         "config" => "droid.toml",
@@ -698,6 +786,9 @@ fn cmd_edit(ctx: &Ctx, name: &str, what: &str) -> Result<i32> {
 }
 
 fn cmd_rm(ctx: &Ctx, name: &str, yes: bool) -> Result<i32> {
+    if name == COORDINATOR {
+        return die(format!("{COORDINATOR} is built in and can't be removed (`droid pause {COORDINATOR}` stops it)"));
+    }
     let cfg = config::load(ctx, name, false)?;
     let conn = db::connect(ctx)?;
     if !yes {
@@ -791,7 +882,9 @@ fn cmd_heartbeat(ctx: &Ctx, name: &str, wait: bool) -> Result<i32> {
 // ---- tasks ---------------------------------------------------------------------------
 
 fn cmd_give(ctx: &Ctx, o: &TaskOpts, goal: bool, quiet: bool) -> Result<i32> {
-    config::load(ctx, &o.droid, false)?;
+    if !goal {
+        config::load(ctx, &o.droid, false)?;
+    }
     let body = read_body(o.body.as_deref(), true)?;
     let g = actions::give(
         ctx,
@@ -814,6 +907,7 @@ fn cmd_give(ctx: &Ctx, o: &TaskOpts, goal: bool, quiet: bool) -> Result<i32> {
         return wait_quiet(&conn, tid);
     }
     let kind = if goal { "goal" } else { "task" };
+    let o = &TaskOpts { droid: if goal { COORDINATOR.into() } else { o.droid.clone() }, ..o.clone() };
     let when = if g.start > db::now() + 1.0 { format!(", starts {}", ago(g.start)) } else { String::new() };
     let rep = g.every.map_or(String::new(), |e| format!(", every {}", fmt_duration(e as f64)));
     println!("#{tid} {kind} for {}{when}{rep}: {}", o.droid, o.title);
@@ -973,10 +1067,26 @@ fn cmd_task_show(ctx: &Ctx, id: i64) -> Result<i32> {
     if let Some(sid) = &t.session_id
         && let Ok(cfg) = config::load(ctx, &t.droid, false)
     {
-        println!("  {d}session {sid} · open it: cd {} && claude --resume {sid}{r}", cfg.cwd().display());
+        println!("  {d}last session {sid} · open it: cd {} && claude --resume {sid}{r}", cfg.cwd().display());
     }
     if !t.body.is_empty() {
         println!("\n{}", t.body.trim());
+    }
+    if t.kind != "heartbeat" {
+        let ip = ledger::instructions_path(ctx, t.id);
+        let lp = ledger::ledger_path(ctx, t.id);
+        if ip.exists() || lp.exists() {
+            println!("\n{b}files{r}  {d}(droid edit {} [instructions|ledger]){r}", t.id);
+            println!("  {}\n  {}", ip.display(), lp.display());
+        }
+        let rm = Roadmap::parse(&ledger::read_ledger(ctx, t.id));
+        if !rm.is_empty() {
+            println!("\n{b}roadmap{r}  {}/{} done", rm.done_count(), rm.items.len());
+            for it in &rm.items {
+                let mark = if it.done { format!("{}✔{r}", PAL.green) } else { "·".into() };
+                println!("  {mark} {}", it.text);
+            }
+        }
     }
     let ns = db::notes(&conn, t.id, 1000)?;
     let pending = db::pending_messages(&conn, t.id)?;
@@ -1063,6 +1173,20 @@ fn report(
     let cancelled = || die(format!("task #{tid} was cancelled by the operator; stop working on it"));
     if t.status == "cancelled" {
         return cancelled();
+    }
+    // A worker's done/block/fail on a goal is a report to the coordinator, not a verdict:
+    // the goal goes back to it when this run ends.
+    let who = me(ctx);
+    let worker = t.kind == "goal" && who != COORDINATOR && who != "operator" && t.status == "running";
+    if worker && let Some(st @ ("done" | "blocked" | "failed")) = status {
+        let upd = Upd { handoff: Some(Some(COORDINATOR.into())), ..Default::default() };
+        if db::update_task_where(&conn, tid, &upd, "AND status!='cancelled'")? == 0 {
+            return cancelled();
+        }
+        let text = if text.is_empty() { label.to_string() } else { format!("{label}: {text}") };
+        db::add_note(&conn, tid, &who, &text)?;
+        println!("#{tid}: {st} reported to the {COORDINATOR}; it takes over when this run ends");
+        return Ok(0);
     }
     if let Some(status) = status {
         let mut upd = Upd { status: Some(status.into()), ..extra };

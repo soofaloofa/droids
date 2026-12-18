@@ -12,6 +12,10 @@
 //!     memory.md            durable notes the droid maintains itself
 //!     workspace/           the droid's working directory
 //!     runs/<run>.jsonl     raw stream-json transcript of each run
+//!   droids/coordinator/    built-in droid that plans goals and assigns their items
+//!   tasks/<id>/
+//!     instructions.md      the operator's words: objective + every `droid msg` (read-only to droids)
+//!     ledger.md            the droid's working memory: roadmap checklist, tried, next step
 //! ```
 
 use std::env;
@@ -94,6 +98,7 @@ impl Ctx {
     pub fn ensure_home(&self) -> io::Result<()> {
         fs::create_dir_all(self.droids_dir())?;
         self.install_shim()?;
+        crate::config::seed_coordinator(self)?;
         Ok(())
     }
 

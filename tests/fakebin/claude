@@ -5,6 +5,9 @@
 #   done | block | fail | snooze  call the matching `droid` command
 #   give                          droid queues a follow-up task for itself
 #   msg                           an operator message arrives mid-run
+#   escalate                      droid hands the task to the coordinator
+#   plan                          write a roadmap ($FAKE_PLAN lines, '|'-separated) into the ledger
+#   tick                          tick the first unticked roadmap item
 #   sleep                         hang (for cancel/timeout tests)
 #   plain                         (no-op)
 # then the run ends with: error (result text $FAKE_ERROR, default "boom") | ratelimit | success.
@@ -41,6 +44,16 @@ for step in $mode; do
         snooze) droid snooze 1h "snoozed via fake" >/dev/null || exit 1 ;;
         give) droid give "$DROID_NAME" "follow-up from heartbeat" >/dev/null || exit 1 ;;
         msg) droid msg "$DROID_TASK_ID" "also do y" >/dev/null || exit 1 ;;
+        escalate) droid escalate "too big for one droid" >/dev/null || exit 1 ;;
+        plan)
+            ledger="$DROIDS_HOME/tasks/$DROID_TASK_ID/ledger.md"
+            { printf '# Ledger\n\n## Roadmap\n'
+              printf '%s\n' "${FAKE_PLAN:-one|two}" | tr '|' '\n' | sed 's/^/- [ ] /'
+            } > "$ledger" ;;
+        tick)
+            ledger="$DROIDS_HOME/tasks/$DROID_TASK_ID/ledger.md"
+            awk '!d && /^- \[ \]/ { sub(/^- \[ \]/, "- [x]"); d = 1 } { print }' "$ledger" > "$ledger.new" &&
+                mv "$ledger.new" "$ledger" ;;
         sleep) sleep 600 ;;
     esac
 done

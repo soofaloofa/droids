@@ -74,7 +74,13 @@ fn serves_pages_and_performs_an_action() {
     }
     let (st, ov) = http(p, "GET", "/api/overview", &[], None);
     assert_eq!(st, 200);
-    assert_eq!(serde_json::from_str::<Value>(&ov).unwrap()["droids"][0]["name"], "e2e");
+    let names: Vec<String> = serde_json::from_str::<Value>(&ov).unwrap()["droids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, ["coordinator", "e2e"]); // the coordinator is built in
     assert_eq!(http(p, "GET", "/api/tasks", &[], None).0, 200);
 
     // foreign Host / Origin

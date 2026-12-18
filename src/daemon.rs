@@ -6,6 +6,11 @@
 //!
 //! When a droid is idle and its heartbeat is due, the daemon enqueues a heartbeat
 //! task: a short check-in where the droid reviews standing orders and its queue.
+//!
+//! A goal is one task row whose `droid` column moves: to the built-in coordinator
+//! while it plans, then to whichever droid owns the next roadmap item (see
+//! `runner::finalize`). So a goal runs strictly one item at a time, and never at once
+//! with other work of the droid it is with.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -136,6 +141,11 @@ impl Daemon {
                 runner::kill(pid as i32, libc::SIGTERM);
             }
         }
+        // a worker reported back to the coordinator, then the run died before it ended
+        self.conn.execute(
+            "UPDATE tasks SET droid=handoff, handoff=NULL, not_before=0 WHERE status='running' AND handoff IS NOT NULL",
+            [],
+        )?;
         let n =
             self.conn.execute("UPDATE tasks SET status='pending', updated_at=? WHERE status='running'", [db::now()])?;
         self.conn.execute(
@@ -397,7 +407,7 @@ pub fn init_logging(verbose: bool) {
 }
 
 pub fn run_foreground(ctx: &Ctx, max_concurrent: Option<usize>, verbose: bool) -> Result<i32> {
-    ctx.ensure_home()?;
+    ctx.ensure_home()?; // also seeds the built-in coordinator
     init_logging(verbose);
     let Some(_lock) = lock(ctx)? else {
         eprintln!("daemon already running (pid {})", running_pid(ctx).map_or("?".into(), |p| p.to_string()));

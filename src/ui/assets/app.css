@@ -188,3 +188,11 @@ tr.click{cursor:pointer}tr.click:hover td{background:var(--bg2)}
 .scroll>*{flex:none}
 textarea.edit{width:100%;min-height:320px;resize:vertical;box-sizing:border-box;font:12px/1.5 var(--mono);background:var(--bg2);color:var(--fg);border:1px solid var(--bg3);border-radius:var(--r);padding:10px}
 .seg button[disabled]{opacity:.45;cursor:default}
+
+.sp{flex:1}
+.roadmap{list-style:none;padding:0;margin:4px 0 8px}
+.roadmap li{display:flex;gap:8px;padding:4px 0;border-bottom:1px solid var(--bg3)}
+.roadmap li.done{color:var(--fg2)}
+.roadmap .ck{width:1.2em;flex:none;text-align:center}
+.roadmap li.done .ck{color:var(--green)}
+.pre.doc{white-space:pre-wrap}

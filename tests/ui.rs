@@ -202,7 +202,7 @@ fn actions_match_the_cli() {
     );
     assert_eq!(r.status, 200);
     assert_eq!(snap(&cli, 1), snap(&ui, j(&r)["id"].as_i64().unwrap()));
-    assert_eq!(cli.cli(&["goal", "b1", "g1"]), 0);
+    assert_eq!(cli.cli(&["goal", "g1"]), 0);
     let r = post(&s, "/api/give", json!({"droid":"b1","title":"g1","goal":true}));
     assert_eq!(snap(&cli, 2), snap(&ui, j(&r)["id"].as_i64().unwrap()));
     assert_eq!(snap(&ui, 2)["kind"], "goal");
@@ -486,4 +486,49 @@ fn save_rejects_bad_requests() {
         ..Default::default()
     });
     assert_eq!(r.status, 403);
+}
+
+// ---- task files ---------------------------------------------------------------------------
+
+#[test]
+fn task_detail_has_files_and_roadmap_and_saves_with_conflict_check() {
+    let h = Home::new();
+    let s = server(&h);
+    assert_eq!(h.cli(&["give", "b1", "two steps"]), 0);
+    let lp = droids::ledger::ledger_path(&h.ctx, 1);
+    std::fs::write(&lp, "# L\n- [x] one\n- [ ] @b1 two\n").unwrap();
+    let d = j(&get(&s, "/api/task/1"));
+    assert!(d["instructions"].as_str().unwrap().contains("two steps"));
+    assert_eq!(d["roadmap"]["done"], 1);
+    assert_eq!(d["roadmap"]["total"], 2);
+    assert_eq!(d["roadmap"]["items"][1]["assignee"], "b1");
+    assert_eq!(j(&get(&s, "/api/droid/b1"))["roadmaps"]["1"]["next"], "@b1 two");
+
+    let base = d["instructions"].as_str().unwrap().to_string();
+    let save = |file: &str, content: &str, base: &str| {
+        post(&s, "/api/task/save", json!({"id": 1, "file": file, "content": content, "base": base}))
+    };
+    assert_eq!(save("instructions", "new rules\n", &base).status, 200);
+    assert_eq!(droids::ledger::read_instructions(&h.ctx, 1), "new rules\n");
+    use std::os::unix::fs::PermissionsExt;
+    let ip = droids::ledger::instructions_path(&h.ctx, 1);
+    assert_eq!(std::fs::metadata(&ip).unwrap().permissions().mode() & 0o777, 0o444);
+    assert_eq!(save("instructions", "clobber", &base).status, 409);
+    assert_eq!(save("ledger", "x", "stale").status, 409);
+    assert_eq!(save("ledger", "- [x] all\n", &std::fs::read_to_string(&lp).unwrap()).status, 200);
+    assert_eq!(save("persona", "x", "").status, 400);
+    assert_eq!(post(&s, "/api/task/save", json!({"id": 99, "file": "ledger", "content": "", "base": ""})).status, 404);
+}
+
+#[test]
+fn escalate_from_the_ui() {
+    let h = Home::new();
+    let s = server(&h);
+    assert_eq!(h.cli(&["give", "b1", "big"]), 0);
+    assert_eq!(post(&s, "/api/escalate", json!({"id": 1})).status, 200);
+    assert_eq!(h.task(1).kind, "goal");
+    assert_eq!(post(&s, "/api/escalate", json!({"id": 1})).status, 400);
+    // a goal given from the UI goes to the coordinator whatever droid it names
+    let r = post(&s, "/api/give", json!({"droid": "b1", "title": "crew", "goal": true}));
+    assert_eq!(h.task(j(&r)["id"].as_i64().unwrap()).droid, "coordinator");
 }

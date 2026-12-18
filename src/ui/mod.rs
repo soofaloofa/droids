@@ -14,7 +14,7 @@ use std::thread;
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
-use crate::actions::{self, Cancelled, DroidFile, GiveOpts, MsgState};
+use crate::actions::{self, Cancelled, DroidFile, GiveOpts, MsgState, TaskFile};
 use crate::cli::CliError;
 use crate::config::ConfigError;
 use crate::paths::Ctx;
@@ -296,6 +296,16 @@ impl Server {
                     .ok_or_else(|| CliError("file must be persona, memory, standing or config".into()))?;
                 actions::save_droid_file(&self.ctx, req_s("droid")?, which, req_s("content")?, req_s("base")?)?;
                 Ok(Resp::json(200, json!({"saved": true})))
+            }
+            "/api/task/save" => {
+                let which = TaskFile::parse(req_s("file")?)
+                    .ok_or_else(|| CliError("file must be instructions or ledger".into()))?;
+                actions::save_task_file(&self.ctx, req_id()?, which, req_s("content")?, req_s("base")?)?;
+                Ok(Resp::json(200, json!({"saved": true})))
+            }
+            "/api/escalate" => {
+                actions::escalate(&self.ctx, req_id()?, s("why").unwrap_or(""))?;
+                Ok(Resp::json(200, json!({"escalated": true})))
             }
             _ => Ok(Resp::err(404, "not found")),
         }
