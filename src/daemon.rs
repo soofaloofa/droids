@@ -4,9 +4,6 @@
 //! droids run in parallel up to max_concurrent. All state is in SQLite, so the CLI
 //! never talks to the daemon directly: it writes tasks, the daemon picks them up.
 //!
-//! When a droid is idle and its heartbeat is due, the daemon enqueues a heartbeat
-//! task: a short check-in where the droid reviews standing orders and its queue.
-//!
 //! A goal is one task row whose `droid` column moves: to the built-in coordinator
 //! while it plans, then to whichever droid owns the next roadmap item (see
 //! `runner::finalize`). So a goal runs strictly one item at a time, and never at once
@@ -27,8 +24,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use rusqlite::{Connection, params};
 
-use crate::config::{self, DroidConfig, GlobalConfig, fmt_duration};
-use crate::db::{self, NewTask, Task, Upd};
+use crate::config::{self, GlobalConfig, fmt_duration};
+use crate::db::{self, Task, Upd};
 use crate::paths::{Ctx, user_home};
 use crate::runner::{self, Outcome};
 
@@ -37,46 +34,15 @@ pub const POLL: Duration = Duration::from_secs(2);
 pub const PRUNE_EVERY_S: f64 = 6.0 * 3600.0;
 pub const LABEL: &str = "local.droids.daemon";
 
-pub fn heartbeat_due(conn: &Connection, cfg: &DroidConfig, now: Option<f64>) -> Result<bool> {
-    if cfg.heartbeat == 0 || cfg.paused() || !config::in_active_hours_now(&cfg.active_hours) {
-        return Ok(false);
-    }
-    let (last, open): (Option<f64>, i64) = conn.query_row(
-        "SELECT MAX(created_at), COALESCE(SUM(status IN ('pending','running')), 0)
-         FROM tasks WHERE droid=? AND kind='heartbeat'",
-        [&cfg.name],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if open > 0 {
-        return Ok(false);
-    }
-    Ok(now.unwrap_or_else(db::now) - last.unwrap_or(0.0) >= cfg.heartbeat as f64)
-}
-
-pub fn enqueue_heartbeat(conn: &Connection, droid: &str) -> Result<i64> {
-    db::add_task(
-        conn,
-        &NewTask { kind: "heartbeat".into(), created_by: "runtime".into(), ..NewTask::new(droid, "heartbeat") },
-    )
-}
-
-/// Drop finished heartbeats and run logs older than the retention window.
-/// Returns (heartbeats deleted, log files deleted).
-pub fn prune(conn: &Connection, retention_s: i64) -> Result<(usize, usize)> {
+/// Drop run logs of finished tasks older than the retention window.
+/// Returns the number of log files deleted.
+pub fn prune(conn: &Connection, retention_s: i64) -> Result<usize> {
     let cutoff = db::now() - retention_s as f64;
     const FINISHED: &str = "('done','failed','cancelled')";
-    let old_hb: Vec<i64> = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT id FROM tasks t WHERE kind='heartbeat' AND status IN {FINISHED} AND updated_at<?
-             AND id < (SELECT MAX(id) FROM tasks h WHERE h.droid=t.droid AND h.kind='heartbeat')"
-        ))?;
-        stmt.query_map([cutoff], |r| r.get(0))?.collect::<Result<_, _>>()?
-    };
     let logs: Vec<(i64, String)> = {
         let mut stmt = conn.prepare(&format!(
             "SELECT r.id, r.log_path FROM runs r JOIN tasks t ON t.id=r.task_id
-             WHERE r.log_path IS NOT NULL AND r.ended_at<? AND
-                   (t.status IN {FINISHED} OR t.kind='heartbeat')"
+             WHERE r.log_path IS NOT NULL AND r.ended_at<? AND t.status IN {FINISHED}"
         ))?;
         stmt.query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
     };
@@ -90,13 +56,7 @@ pub fn prune(conn: &Connection, retention_s: i64) -> Result<(usize, usize)> {
         }
         conn.execute("UPDATE runs SET log_path=NULL WHERE id=?", [id])?;
     }
-    if !old_hb.is_empty() {
-        let q = vec!["?"; old_hb.len()].join(",");
-        for (table, col) in [("runs", "task_id"), ("notes", "task_id"), ("messages", "task_id"), ("tasks", "id")] {
-            conn.execute(&format!("DELETE FROM {table} WHERE {col} IN ({q})"), rusqlite::params_from_iter(&old_hb))?;
-        }
-    }
-    Ok((old_hb.len(), files))
+    Ok(files)
 }
 
 pub struct Daemon {
@@ -204,9 +164,9 @@ impl Daemon {
             return Ok(());
         }
         self.last_prune = db::now();
-        let (hb, files) = prune(&self.conn, self.gcfg.retention)?;
-        if hb > 0 || files > 0 {
-            log::info!(target: TARGET, "pruned {hb} old heartbeat(s), {files} log file(s)");
+        let files = prune(&self.conn, self.gcfg.retention)?;
+        if files > 0 {
+            log::info!(target: TARGET, "pruned {files} old log file(s)");
         }
         Ok(())
     }
@@ -257,12 +217,7 @@ impl Daemon {
             if cfg.paused() {
                 continue;
             }
-            let mut task = db::claim_next(&self.conn, &name)?;
-            if task.is_none() && heartbeat_due(&self.conn, &cfg, None)? {
-                enqueue_heartbeat(&self.conn, &name)?;
-                task = db::claim_next(&self.conn, &name)?;
-            }
-            if let Some(task) = task {
+            if let Some(task) = db::claim_next(&self.conn, &name)? {
                 let ctx = self.ctx.clone();
                 let shutdown = Arc::clone(&self.shutdown);
                 let handle = thread::Builder::new()

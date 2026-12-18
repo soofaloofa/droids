@@ -141,10 +141,8 @@ pub fn msg(ctx: &Ctx, id: i64, text: &str, no_wake: bool) -> Result<Messaged> {
         return die("empty message");
     }
     db::add_message(&conn, t.id, text)?;
-    if t.kind != "heartbeat" {
-        // the operator's words outlive the conversation: they stay in instructions.md
-        ledger::append_message(ctx, &t, db::now(), text)?;
-    }
+    // the operator's words outlive the conversation: they stay in instructions.md
+    ledger::append_message(ctx, &t, db::now(), text)?;
     if t.status != "running" && !no_wake {
         let cfg = config::load(ctx, &t.droid, false)?;
         let mut upd = Upd { not_before: Some(0.0), errors: Some(0), ..Upd::status("pending") };
@@ -182,7 +180,6 @@ pub fn escalate(ctx: &Ctx, id: i64, why: &str) -> Result<()> {
     let conn = db::connect(ctx)?;
     let t = task_or_die(&conn, id)?;
     match (t.kind.as_str(), t.status.as_str()) {
-        ("heartbeat", _) => return die("a heartbeat can't be escalated: `droid goal \"...\"` instead"),
         ("goal", _) => return die(format!("#{id} is already a goal")),
         (_, s) if FINISHED.contains(&s) => return die(format!("#{id} is {s}")),
         _ => {}
@@ -224,9 +221,6 @@ impl TaskFile {
 pub fn save_task_file(ctx: &Ctx, id: i64, which: TaskFile, content: &str, base: &str) -> Result<()> {
     let conn = db::connect(ctx)?;
     let t = task_or_die(&conn, id)?;
-    if t.kind == "heartbeat" {
-        return die("heartbeats have no task files");
-    }
     ledger::ensure_files(ctx, &t, &[])?;
     let (current, name) = match which {
         TaskFile::Instructions => (ledger::read_instructions(ctx, id), "instructions.md"),

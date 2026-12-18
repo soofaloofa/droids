@@ -42,7 +42,7 @@ for step in $mode; do
     case "$step" in
         done|block|fail) droid "$step" "$step via fake" >/dev/null || exit 1 ;;
         snooze) droid snooze 1h "snoozed via fake" >/dev/null || exit 1 ;;
-        give) droid give "$DROID_NAME" "follow-up from heartbeat" >/dev/null || exit 1 ;;
+        give) droid give "$DROID_NAME" "follow-up" >/dev/null || exit 1 ;;
         msg) droid msg "$DROID_TASK_ID" "also do y" >/dev/null || exit 1 ;;
         escalate) droid escalate "too big for one droid" >/dev/null || exit 1 ;;
         plan)

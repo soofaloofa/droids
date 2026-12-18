@@ -21,7 +21,7 @@ use crate::paths::{Ctx, valid_name};
 use crate::render;
 
 pub const STATUSES: [&str; 6] = ["pending", "running", "blocked", "done", "failed", "cancelled"];
-pub const KINDS: [&str; 3] = ["task", "goal", "heartbeat"];
+pub const KINDS: [&str; 2] = ["task", "goal"];
 
 /// Open the database read-only. `None` when it doesn't exist yet (or has no
 /// schema): callers treat that as "empty".
@@ -84,15 +84,14 @@ pub enum StatusSel {
 pub struct TaskFilter {
     pub droid: Option<String>,
     pub status: StatusSel,
-    /// `None` = every kind (heartbeats still hidden unless `heartbeats`)
+    /// `None` = every kind
     pub kind: Option<&'static str>,
-    pub heartbeats: bool,
     pub limit: i64,
 }
 
 impl Default for TaskFilter {
     fn default() -> Self {
-        TaskFilter { droid: None, status: StatusSel::Active, kind: None, heartbeats: false, limit: 100 }
+        TaskFilter { droid: None, status: StatusSel::Active, kind: None, limit: 100 }
     }
 }
 
@@ -125,7 +124,6 @@ impl TaskFilter {
                         s => Some(KINDS.iter().find(|x| **x == s).ok_or_else(|| format!("bad kind {s:?}"))?),
                     }
                 }
-                "heartbeats" => f.heartbeats = matches!(v.as_str(), "1" | "true" | "on"),
                 "limit" => {
                     f.limit = v.parse::<i64>().map_err(|_| format!("bad limit {v:?}"))?.clamp(1, 500);
                 }
@@ -153,8 +151,6 @@ impl TaskFilter {
         if let Some(k) = self.kind {
             c.push("kind=?".into());
             v.push(k.to_string().into());
-        } else if !self.heartbeats {
-            c.push("(kind!='heartbeat' OR status='running')".into());
         }
         let mut sql = "SELECT * FROM tasks".to_string();
         if !c.is_empty() {
@@ -235,10 +231,8 @@ fn droid_json(ctx: &Ctx, conn: Option<&Connection>, name: &str) -> Result<Value>
         Err(e) => return Ok(json!({"name": name, "state": "config-error", "error": e.0})),
     };
     let (mut pending, mut blocked, mut running) = (0i64, 0i64, None::<Value>);
-    let mut last_hb = 0.0;
     if let Some(conn) = conn {
-        let mut stmt =
-            conn.prepare("SELECT status, COUNT(*) FROM tasks WHERE droid=? AND kind!='heartbeat' GROUP BY status")?;
+        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM tasks WHERE droid=? GROUP BY status")?;
         for row in stmt.query_map([name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
             let (s, n) = row?;
             match s.as_str() {
@@ -252,11 +246,6 @@ fn droid_json(ctx: &Ctx, conn: Option<&Connection>, name: &str) -> Result<Value>
                 Ok(json!({"id": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?}))
             })
             .optional()?;
-        last_hb = conn
-            .query_row("SELECT MAX(created_at) FROM tasks WHERE droid=? AND kind='heartbeat'", [name], |r| {
-                r.get::<_, Option<f64>>(0)
-            })?
-            .unwrap_or(0.0);
     }
     let (mut spend, mut current, mut activity) = (0.0, None::<Value>, vec![0.0f64; 24]);
     if let Some(conn) = conn {
@@ -268,7 +257,7 @@ fn droid_json(ctx: &Ctx, conn: Option<&Connection>, name: &str) -> Result<Value>
         )?;
         current = conn
             .query_row(
-                "SELECT id,title,kind FROM tasks WHERE droid=? AND kind!='heartbeat' AND status IN ('running','blocked')
+                "SELECT id,title,kind FROM tasks WHERE droid=? AND status IN ('running','blocked')
                  ORDER BY (status='blocked') DESC, id DESC LIMIT 1",
                 [name],
                 |r| Ok(json!({"id": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?})),
@@ -291,16 +280,8 @@ fn droid_json(ctx: &Ctx, conn: Option<&Connection>, name: &str) -> Result<Value>
     } else {
         "idle"
     };
-    let heartbeat = (cfg.heartbeat != 0).then(|| {
-        json!({
-            "every_s": cfg.heartbeat,
-            "next_at": last_hb + cfg.heartbeat as f64,
-            "in_active_hours": config::in_active_hours_now(&cfg.active_hours),
-            "active_hours": cfg.active_hours,
-        })
-    });
     Ok(json!({"name": name, "state": state, "running": running, "pending": pending,
-              "blocked": blocked, "heartbeat": heartbeat, "spend_24h": spend, "current": current,
+              "blocked": blocked, "spend_24h": spend, "current": current,
               "activity": activity}))
 }
 
@@ -336,7 +317,7 @@ pub fn overview(ctx: &Ctx, conn: Option<&Connection>) -> Result<Value> {
         counts.insert(st.into(), 0.into());
     }
     if let Some(conn) = conn {
-        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM tasks WHERE kind!='heartbeat' GROUP BY status")?;
+        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM tasks GROUP BY status")?;
         for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
             let (st, n) = row?;
             counts.insert(st, n.into());
@@ -348,14 +329,14 @@ pub fn overview(ctx: &Ctx, conn: Option<&Connection>) -> Result<Value> {
         // blocked always; failed within the last week
         let t = db::query_tasks(
             conn,
-            "SELECT * FROM tasks WHERE status='blocked' OR (status='failed' AND kind!='heartbeat' AND updated_at>?)
+            "SELECT * FROM tasks WHERE status='blocked' OR (status='failed' AND updated_at>?)
              ORDER BY id DESC LIMIT 50",
             [now - 7.0 * 86400.0],
         )?;
         needs = t.iter().map(task_json).collect();
         let t = db::query_tasks(
             conn,
-            "SELECT * FROM tasks WHERE status IN ('done','failed') AND kind!='heartbeat' AND updated_at>?
+            "SELECT * FROM tasks WHERE status IN ('done','failed') AND updated_at>?
              ORDER BY updated_at DESC LIMIT 10",
             [now - 86400.0],
         )?;
@@ -678,12 +659,11 @@ pub fn timeline(ctx: &Ctx, conn: Option<&Connection>, name: &str, max_runs: i64)
     let mut items: Vec<(f64, Value)> = vec![];
     let mut blocked = vec![];
     if let Some(conn) = conn {
-        // `max_runs` counts real work: heartbeat check-ins ride along inside that window but never shrink it.
         let runs = db::query_runs(
             conn,
             "SELECT * FROM (SELECT * FROM runs WHERE droid=?1 AND started_at >= COALESCE(
-                 (SELECT MIN(s) FROM (SELECT r.started_at AS s FROM runs r JOIN tasks t ON t.id=r.task_id
-                  WHERE r.droid=?1 AND t.kind!='heartbeat' ORDER BY r.id DESC LIMIT ?2)), 0)
+                 (SELECT MIN(s) FROM (SELECT started_at AS s FROM runs
+                  WHERE droid=?1 ORDER BY id DESC LIMIT ?2)), 0)
               ORDER BY id DESC LIMIT 500) ORDER BY id",
             rusqlite::params![name, max_runs],
         )?;
@@ -694,7 +674,7 @@ pub fn timeline(ctx: &Ctx, conn: Option<&Connection>, name: &str, max_runs: i64)
             rusqlite::params![name, since],
         )?;
         let kind_of = |id: i64| tasks.iter().find(|t| t.id == id).map(|t| t.kind.clone());
-        for t in tasks.iter().filter(|t| t.kind != "heartbeat") {
+        for t in &tasks {
             items.push((t.created_at, json!({"type": "assignment", "t": t.created_at, "task": task_json(t)})));
         }
         for t in tasks.iter().filter(|t| t.status == "blocked") {
@@ -773,15 +753,14 @@ mod tests {
     fn filter_defaults_and_errors() {
         let f = TaskFilter::parse("").unwrap();
         assert_eq!(f, TaskFilter::default());
-        let (sql, _) = f.sql();
-        assert!(sql.contains("kind!='heartbeat'"));
         assert!(TaskFilter::parse("status=bogus").is_err());
         assert!(TaskFilter::parse("kind=x").is_err());
         assert!(TaskFilter::parse("droid=../etc").is_err());
         assert!(TaskFilter::parse("limit=abc").is_err());
         assert_eq!(TaskFilter::parse("limit=99999").unwrap().limit, 500);
-        let f = TaskFilter::parse("kind=heartbeat&status=all&droid=b1").unwrap();
-        assert_eq!(f.kind, Some("heartbeat"));
+        assert!(TaskFilter::parse("kind=heartbeat").is_err());
+        let f = TaskFilter::parse("kind=goal&status=all&droid=b1").unwrap();
+        assert_eq!(f.kind, Some("goal"));
         assert_eq!(f.status, StatusSel::All);
     }
 

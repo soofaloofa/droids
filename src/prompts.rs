@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use chrono::{Local, TimeZone};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::Connection;
 
 use crate::config::{self, DroidConfig, fmt_duration};
 use crate::db::{self, Task};
@@ -14,7 +14,6 @@ use crate::paths::Ctx;
 use crate::text::{head, squash};
 
 pub const MEMORY_LIMIT: usize = 12_000;
-pub const HEARTBEAT_OK: &str = "HEARTBEAT_OK";
 
 const OPERATING_MANUAL: &str = r#"# Operating manual (droid runtime)
 
@@ -28,7 +27,11 @@ nobody is watching and nobody can answer a question mid-run.
 - Long-term memory: `{home}/memory.md` (current contents below). Update it with
   durable facts you'll want on future tasks: environment details, conventions,
   preferences, lessons. Keep it tidy and short; it is not a log.
-- Standing orders: `{home}/standing.md` (below). Only the operator changes these.
+- Standing orders: `{home}/standing.md` (below). Permanent rules from the operator.
+  Follow them in every run, task and chat, whether or not the work mentions
+  them. They are rules, not tasks: never treat one as work to start. If a task's
+  instructions conflict with a standing order, `droid block` and ask. Only the operator
+  changes them.
 
 ## Every task has two files
 - `instructions.md`: the objective and every message the operator has sent about it.
@@ -96,7 +99,11 @@ pub fn system_prompt(cfg: &DroidConfig, chat: bool) -> String {
     if chat {
         parts.push(CHAT_MANUAL.replace("{name}", &cfg.name));
     }
-    parts.push(section("Standing orders (standing.md)", &cfg.standing(), MEMORY_LIMIT));
+    let standing = cfg.standing();
+    if !standing.is_empty() {
+        let body = format!("Permanent rules from the operator. Always follow them.\n\n{standing}");
+        parts.push(section("Standing orders (standing.md)", &body, MEMORY_LIMIT));
+    }
     let mem = cfg.memory();
     let mem = mem.trim();
     if !mem.is_empty() && mem != format!("# {} memory", cfg.name) {
@@ -115,10 +122,6 @@ pub fn fmt_local(t: f64, fmt: &str) -> String {
         Some(d) => d.format(fmt).to_string(),
         None => "?".into(),
     }
-}
-
-fn ago(t: f64) -> String {
-    fmt_duration(db::now() - t) + " ago"
 }
 
 /// Why the coordinator is being woken for a goal, judged from the ledger.
@@ -161,9 +164,6 @@ fn crew_lines(ctx: &Ctx) -> Vec<String> {
 }
 
 pub fn run_prompt(ctx: &Ctx, conn: &Connection, task: &Task, cfg: &DroidConfig) -> Result<String> {
-    if task.kind == "heartbeat" {
-        return heartbeat_prompt(conn, cfg, task);
-    }
     let goal = task.kind == "goal";
     let coordinator = cfg.name == COORDINATOR;
     let it = task.iterations + 1;
@@ -277,111 +277,4 @@ pub fn run_prompt(ctx: &Ctx, conn: &Connection, task: &Task, cfg: &DroidConfig) 
         );
     }
     Ok(lines.join("\n").trim().to_string() + "\n")
-}
-
-pub fn heartbeat_prompt(conn: &Connection, cfg: &DroidConfig, task: &Task) -> Result<String> {
-    let name = &cfg.name;
-    let prev: Option<Task> = conn
-        .query_row(
-            "SELECT * FROM tasks WHERE droid=? AND kind='heartbeat' AND id<? AND status!='pending'
-             ORDER BY id DESC LIMIT 1",
-            params![name, task.id],
-            Task::from_row,
-        )
-        .optional()?;
-    let since = prev.as_ref().map(|p| p.created_at).unwrap_or(0.0);
-    let mut lines: Vec<String> = vec![
-        format!("# Heartbeat #{}", task.id),
-        format!("Now: {}", ts(db::now())),
-        format!("Last heartbeat: {}", if prev.is_some() { ago(since) } else { "never".into() }),
-        String::new(),
-        "This is a periodic check-in, not a work session. Review your standing orders".into(),
-        "and your queue, then decide what (if anything) needs to happen.".into(),
-        String::new(),
-    ];
-
-    lines.push("## Standing orders".into());
-    let standing = cfg.standing();
-    lines.push(if standing.is_empty() {
-        "(none - the operator hasn't given standing orders)".into()
-    } else {
-        standing
-    });
-
-    let active = db::query_tasks(
-        conn,
-        "SELECT * FROM tasks WHERE droid=? AND kind!='heartbeat'
-         AND status IN ('pending','running','blocked') ORDER BY id",
-        [name],
-    )?;
-    lines.push(String::new());
-    lines.push("## Your queue".into());
-    if active.is_empty() {
-        lines.push("(empty)".into());
-    }
-    let now = db::now();
-    for t in &active {
-        let mut extra = String::new();
-        if t.status == "pending" && t.not_before > now {
-            extra = format!(", next run in {}", fmt_duration(t.not_before - now));
-        }
-        if let Some(every) = t.every_s.filter(|e| *e != 0) {
-            extra += &format!(", repeats every {}", fmt_duration(every as f64));
-        }
-        let why = match &t.result {
-            Some(r) if t.status == "blocked" && !r.is_empty() => format!(" - {}", head(r, 200)),
-            _ => String::new(),
-        };
-        lines.push(format!("- #{} {} {}{extra}: {}{why}", t.id, t.kind, t.status, t.title));
-    }
-
-    let after = if since != 0.0 { since } else { now - 86400.0 };
-    let finished = db::query_tasks(
-        conn,
-        "SELECT * FROM tasks WHERE droid=? AND kind!='heartbeat'
-         AND status IN ('done','failed','cancelled') AND updated_at>? ORDER BY id",
-        params![name, after],
-    )?;
-    if !finished.is_empty() {
-        lines.push(String::new());
-        lines.push("## Finished since last heartbeat".into());
-        for t in &finished {
-            let res = squash(t.result_str());
-            let res = head(&res, 240);
-            let suffix = if res.is_empty() { String::new() } else { format!(" - {res}") };
-            lines.push(format!("- #{} {}: {}{suffix}", t.id, t.status, t.title));
-        }
-    }
-
-    if let Some(prev) = &prev {
-        let ns = db::notes(conn, prev.id, 10)?;
-        if !ns.is_empty() || prev.result.as_deref().is_some_and(|r| !r.is_empty()) {
-            lines.push(String::new());
-            lines.push("## Your last heartbeat".into());
-            for n in &ns {
-                lines.push(format!("- {}", n.body));
-            }
-            if let Some(r) = prev.result.as_deref()
-                && !r.is_empty()
-                && r.trim() != HEARTBEAT_OK
-            {
-                lines.push(format!("- result: {}", head(&squash(r), 400)));
-            }
-        }
-    }
-
-    lines.extend([
-        String::new(),
-        "## What to do".into(),
-        "- Quick checks are fine here (a command or two, a file, a PR or CI status).".into(),
-        format!(
-            "- Anything substantial: queue it with `droid give {name} \"...\"` (or `droid goal` for crew-wide work)"
-        ),
-        "  instead of doing it now. Don't duplicate work that's already queued.".into(),
-        "- Follow up on failed or stalled work if it's worth it.".into(),
-        "- `droid note` anything worth knowing next time; update memory.md for durable facts.".into(),
-        format!("- If you took no action, reply with exactly `{HEARTBEAT_OK}` and nothing else."),
-        "  Otherwise reply with one or two lines on what you did (e.g. which tasks you queued).".into(),
-    ]);
-    Ok(lines.join("\n") + "\n")
 }

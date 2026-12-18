@@ -109,33 +109,6 @@ fn hm(s: &str) -> Option<NaiveTime> {
     NaiveTime::from_hms_opt(h.parse().ok()?, m.parse().ok()?, 0)
 }
 
-fn hours(spec: &str) -> Option<(NaiveTime, NaiveTime)> {
-    let (a, b) = spec.split_once('-')?;
-    Some((hm(a)?, hm(b)?))
-}
-
-/// spec like "08:00-20:00" (local); wraps past midnight ("22:00-06:00"). Empty = always.
-pub fn in_active_hours(spec: &str, now: NaiveTime) -> bool {
-    if spec.is_empty() {
-        return true;
-    }
-    let Some((start, end)) = hours(spec) else {
-        return true;
-    };
-    if start <= end { start <= now && now < end } else { now >= start || now < end }
-}
-
-pub fn in_active_hours_now(spec: &str) -> bool {
-    in_active_hours(spec, Local::now().time())
-}
-
-pub fn check_hours(spec: &str) -> Result<(), ConfigError> {
-    if !spec.is_empty() && hours(spec).is_none() {
-        return err(format!("bad active_hours '{spec}' (use e.g. 08:00-20:00)"));
-    }
-    Ok(())
-}
-
 // ---- droid.toml ---------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -160,13 +133,6 @@ pub struct DroidConfig {
     pub max_iterations: i64,
     /// consecutive failed runs before a task fails
     pub max_errors: i64,
-    /// check-in interval; 0 = off
-    pub heartbeat: i64,
-    /// empty = model
-    pub heartbeat_model: String,
-    pub heartbeat_budget_usd: f64,
-    /// heartbeats only fire inside this window
-    pub active_hours: String,
     pub extra_args: Vec<String>,
     pub env: BTreeMap<String, String>,
 }
@@ -189,10 +155,6 @@ impl DroidConfig {
             goal_interval: 300,
             max_iterations: 50,
             max_errors: 3,
-            heartbeat: 0,
-            heartbeat_model: String::new(),
-            heartbeat_budget_usd: 0.5,
-            active_hours: String::new(),
             extra_args: vec![],
             env: BTreeMap::new(),
         }
@@ -280,20 +242,18 @@ pub fn parse_config(name: &str, dir: PathBuf, text: &str, warn: bool) -> Result<
             "effort" => cfg.effort = s()?,
             "permission_mode" => cfg.permission_mode = s()?,
             "workspace" => cfg.workspace = s()?,
-            "heartbeat_model" => cfg.heartbeat_model = s()?,
-            "active_hours" => cfg.active_hours = s()?,
             "allowed_tools" => cfg.allowed_tools = list()?,
             "disallowed_tools" => cfg.disallowed_tools = list()?,
             "add_dirs" => cfg.add_dirs = list()?,
             "extra_args" => cfg.extra_args = list()?,
             "max_budget_usd" => cfg.max_budget_usd = num()?,
             "task_budget_usd" => cfg.task_budget_usd = num()?,
-            "heartbeat_budget_usd" => cfg.heartbeat_budget_usd = num()?,
             "max_iterations" => cfg.max_iterations = int()?,
             "max_errors" => cfg.max_errors = int()?,
             "run_timeout" => cfg.run_timeout = dur()?,
             "goal_interval" => cfg.goal_interval = dur()?,
-            "heartbeat" => cfg.heartbeat = dur()?,
+            // heartbeats were removed; old droid.toml files may still carry these
+            "heartbeat" | "heartbeat_model" | "heartbeat_budget_usd" | "active_hours" => {}
             "env" => {
                 let t = v.as_table().ok_or_else(|| wrong("dict"))?;
                 cfg.env = t
@@ -314,7 +274,6 @@ pub fn parse_config(name: &str, dir: PathBuf, text: &str, warn: bool) -> Result<
     if !PERMISSION_MODES.contains(&cfg.permission_mode.as_str()) {
         return err(format!("{}: permission_mode must be one of {}", f.display(), PERMISSION_MODES.join(", ")));
     }
-    check_hours(&cfg.active_hours)?;
     Ok(cfg)
 }
 
@@ -329,7 +288,7 @@ pub struct GlobalConfig {
     pub banner: bool,
     /// shell command; gets DROID_EVENT, DROID_NAME, DROID_TASK_ID, ...
     pub notify_command: String,
-    /// finished heartbeats and run logs older than this are pruned
+    /// run logs of finished tasks older than this are pruned
     pub retention: i64,
 }
 
@@ -376,21 +335,12 @@ pub fn toml_str(s: &str) -> String {
     toml::Value::String(s.to_string()).to_string()
 }
 
-pub fn default_toml(
-    name: &str,
-    model: &str,
-    permission_mode: &str,
-    workspace: &str,
-    heartbeat: &str,
-    active_hours: &str,
-) -> String {
+pub fn default_toml(name: &str, model: &str, permission_mode: &str, workspace: &str) -> String {
     DEFAULT_TOML
         .replace("{name}", name)
         .replace("\"{model}\"", &toml_str(model))
         .replace("\"{permission_mode}\"", &toml_str(permission_mode))
         .replace("\"{workspace}\"", &toml_str(workspace))
-        .replace("\"{heartbeat}\"", &toml_str(heartbeat))
-        .replace("\"{active_hours}\"", &toml_str(active_hours))
 }
 
 const DEFAULT_TOML: &str = r#"# Runtime config for droid "{name}". Edits take effect on the next run.
@@ -415,13 +365,6 @@ run_timeout = "1h"             # kill a run after this long
 goal_interval = "5m"           # pause between runs of an unfinished task
 max_iterations = 50            # default cap on runs per task
 max_errors = 3                 # consecutive failed runs before a task fails
-
-# Heartbeat: a periodic, cheap check-in while the droid is idle. It reviews
-# standing.md and the droid's queue, and queues work for itself when needed.
-heartbeat = "{heartbeat}"      # e.g. "30m"; empty = off
-heartbeat_model = ""           # e.g. "haiku" to keep check-ins cheap; empty = model
-heartbeat_budget_usd = 0.5
-active_hours = "{active_hours}"  # e.g. "08:00-20:00" (local); heartbeats only inside it
 
 extra_args = []                # passed straight to `claude`
 
@@ -469,7 +412,7 @@ pub fn seed_coordinator(ctx: &Ctx) -> std::io::Result<()> {
     fs::create_dir_all(d.join("workspace"))?;
     fs::create_dir_all(d.join("runs"))?;
     // A dispatcher: it reads, edits the goal's ledger (allowed per run) and uses `droid`.
-    let toml = default_toml(name, "", "dontAsk", "", "", "").replace(
+    let toml = default_toml(name, "", "dontAsk", "").replace(
         "allowed_tools = []             # e.g.",
         "allowed_tools = [\"Read\", \"Glob\", \"Grep\"]  # dispatcher only; e.g.",
     );
@@ -485,9 +428,11 @@ pub fn default_standing(name: &str) -> String {
         "# Standing orders
 
 <!--
-Things {name} should keep an eye on, checked on every heartbeat. One per line, e.g.
-- Every morning, summarize overnight CI failures in repo X and queue fixes for flaky tests.
-- Watch my open PRs; if review comments arrive, queue a task to address them.
+Permanent instructions {name} follows on every run, task and chat.
+These are rules, not tasks (for recurring work use `droid give {name} ... --every 1d`).
+Persona says who {name} is and what it is for; standing orders say how it must work. e.g.
+- Never push to main; always open a PR.
+- Run the test suite before calling any task done.
 Add lines with `droid standing {name} \"...\"` or edit this file (`droid edit {name} standing`).
 -->
 "
@@ -511,19 +456,6 @@ mod tests {
     }
 
     #[test]
-    fn active_hours_wraps_midnight() {
-        let at = |h| NaiveTime::from_hms_opt(h, 0, 0).unwrap();
-        assert!(in_active_hours("22:00-06:00", at(23)));
-        assert!(in_active_hours("22:00-06:00", at(3)));
-        assert!(!in_active_hours("22:00-06:00", at(12)));
-        assert!(in_active_hours("08:00-20:00", at(8)));
-        assert!(!in_active_hours("08:00-20:00", at(20)));
-        assert!(check_hours("8:00-20:00").is_ok());
-        assert!(check_hours("8-20").is_err());
-        assert!(check_hours("25:00-20:00").is_err());
-    }
-
-    #[test]
     fn at_times() {
         let now = Local.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
         let ts = |y, mo, d, h, mi| Local.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap().timestamp() as f64;
@@ -536,7 +468,7 @@ mod tests {
 
     #[test]
     fn coordinator_template_is_valid() {
-        let t = default_toml("coordinator", "", "dontAsk", "", "", "").replace(
+        let t = default_toml("coordinator", "", "dontAsk", "").replace(
             "allowed_tools = []             # e.g.",
             "allowed_tools = [\"Read\", \"Glob\", \"Grep\"]  # dispatcher only; e.g.",
         );
@@ -547,9 +479,8 @@ mod tests {
 
     #[test]
     fn template_is_valid_toml() {
-        let t = default_toml("x", "opus", "auto", "/tmp/a \"b\"", "30m", "");
+        let t = default_toml("x", "opus", "auto", "/tmp/a \"b\"");
         let parsed: toml::Table = t.parse().unwrap();
         assert_eq!(parsed["workspace"].as_str(), Some("/tmp/a \"b\""));
-        assert_eq!(parsed["heartbeat"].as_str(), Some("30m"));
     }
 }

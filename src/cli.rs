@@ -244,13 +244,7 @@ enum Cmd {
         /// working directory (default: the droid's own)
         #[arg(long)]
         workspace: Option<String>,
-        /// check-in interval, e.g. 30m
-        #[arg(long)]
-        heartbeat: Option<String>,
-        /// heartbeat window, e.g. 08:00-20:00
-        #[arg(long)]
-        active_hours: Option<String>,
-        /// standing order (repeatable)
+        /// standing order: a permanent rule (repeatable)
         #[arg(long, value_name = "ORDER")]
         standing: Vec<String>,
     },
@@ -283,14 +277,8 @@ enum Cmd {
         #[arg(required = true)]
         names: Vec<String>,
     },
-    /// show or add standing orders (checked each heartbeat)
+    /// show or add standing orders (permanent rules the droid follows on every run)
     Standing { name: String, order: Vec<String> },
-    /// run a heartbeat check-in now
-    Heartbeat {
-        name: String,
-        #[arg(short, long)]
-        wait: bool,
-    },
     /// talk to a droid interactively (it can queue work for itself)
     Chat {
         name: String,
@@ -329,9 +317,6 @@ enum Cmd {
         all: bool,
         #[arg(long, value_parser = ["pending", "running", "blocked", "done", "failed", "cancelled"])]
         status: Option<String>,
-        /// include heartbeat check-ins
-        #[arg(long)]
-        heartbeats: bool,
         #[arg(long, default_value_t = 50)]
         limit: i64,
     },
@@ -388,7 +373,7 @@ enum Cmd {
         #[arg(long)]
         open: bool,
     },
-    /// delete old heartbeats and run logs
+    /// delete old run logs
     Prune {
         /// age, default: retention from ~/.droids/config.toml
         #[arg(long)]
@@ -476,8 +461,8 @@ pub fn run(ctx: &Ctx, argv: &[String]) -> i32 {
 
 fn dispatch(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
     match cmd {
-        Cmd::New { name, persona, model, permission_mode, workspace, heartbeat, active_hours, standing } => {
-            cmd_new(ctx, &name, persona, model, &permission_mode, workspace, heartbeat, active_hours, standing)
+        Cmd::New { name, persona, model, permission_mode, workspace, standing } => {
+            cmd_new(ctx, &name, persona, model, &permission_mode, workspace, standing)
         }
         Cmd::List => cmd_list(ctx),
         Cmd::Show { name } => cmd_show(ctx, &name),
@@ -486,7 +471,6 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
         Cmd::Pause { names } => cmd_pause(ctx, &names, true),
         Cmd::Resume { names } => cmd_pause(ctx, &names, false),
         Cmd::Standing { name, order } => cmd_standing(ctx, &name, &order),
-        Cmd::Heartbeat { name, wait } => cmd_heartbeat(ctx, &name, wait),
         Cmd::Chat { name, resume, claude_args } => cmd_chat(ctx, &name, resume, claude_args),
         Cmd::Give { opts } => cmd_give(ctx, &opts, false, false),
         Cmd::Goal { opts: g } => {
@@ -522,7 +506,7 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
             };
             cmd_give(ctx, &opts, false, true)
         }
-        Cmd::Tasks { droid, all, status, heartbeats, limit } => cmd_tasks(ctx, droid, all, status, heartbeats, limit),
+        Cmd::Tasks { droid, all, status, limit } => cmd_tasks(ctx, droid, all, status, limit),
         Cmd::Task { cmd: TaskCmd::Show { id } } => cmd_task_show(ctx, id),
         Cmd::Msg { id, text, no_wake } => cmd_msg(ctx, id, &text, no_wake),
         Cmd::Cancel { ids } => cmd_cancel(ctx, &ids),
@@ -553,7 +537,6 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
 
 // ---- droids --------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn cmd_new(
     ctx: &Ctx,
     name: &str,
@@ -561,8 +544,6 @@ fn cmd_new(
     model: Option<String>,
     permission_mode: &str,
     workspace: Option<String>,
-    heartbeat: Option<String>,
-    active_hours: Option<String>,
     standing: Vec<String>,
 ) -> Result<i32> {
     if !valid_name(name) {
@@ -575,10 +556,6 @@ fn cmd_new(
     if d.join("droid.toml").exists() {
         return die(format!("droid {name} already exists at {}", d.display()));
     }
-    let heartbeat = heartbeat.unwrap_or_default();
-    let active_hours = active_hours.unwrap_or_default();
-    config::parse_duration(&heartbeat)?;
-    config::check_hours(&active_hours)?;
     ctx.ensure_home()?;
     fs::create_dir_all(d.join("workspace"))?;
     fs::create_dir_all(d.join("runs"))?;
@@ -586,8 +563,7 @@ fn cmd_new(
         Some(w) if !w.is_empty() => absolute(&expand_tilde(w)).to_string_lossy().into_owned(),
         _ => String::new(),
     };
-    let toml =
-        config::default_toml(name, model.as_deref().unwrap_or(""), permission_mode, &ws, &heartbeat, &active_hours);
+    let toml = config::default_toml(name, model.as_deref().unwrap_or(""), permission_mode, &ws);
     fs::write(d.join("droid.toml"), toml)?;
     let persona = match persona.as_deref() {
         Some(p) => {
@@ -606,10 +582,6 @@ fn cmd_new(
     config::load(ctx, name, false)?; // validate
     println!("created droid {name} at {}", d.display());
     println!("  edit with: droid edit {name} [persona|config|standing|memory]");
-    if !heartbeat.is_empty() {
-        let during = if active_hours.is_empty() { String::new() } else { format!(" during {active_hours}") };
-        println!("  heartbeat every {heartbeat}{during}");
-    }
     daemon_hint(ctx);
     Ok(0)
 }
@@ -625,18 +597,15 @@ fn droid_line(ctx: &Ctx, conn: &Connection, n: &str) -> Result<String> {
         Err(e) => return Ok(format!("{n:<14} {}config error{}: {e}", PAL.red, PAL.reset)),
     };
     let counts: HashMap<String, i64> = {
-        let mut stmt =
-            conn.prepare("SELECT status, COUNT(*) FROM tasks WHERE droid=? AND kind!='heartbeat' GROUP BY status")?;
+        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM tasks WHERE droid=? GROUP BY status")?;
         stmt.query_map([n], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
     };
-    let running: Option<(i64, String)> = conn
-        .query_row("SELECT id,kind FROM tasks WHERE droid=? AND status='running'", [n], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
+    let running: Option<i64> =
+        conn.query_row("SELECT id FROM tasks WHERE droid=? AND status='running'", [n], |r| r.get(0)).optional()?;
     let (state, color) = if cfg.paused() {
         ("paused".to_string(), PAL.yellow)
-    } else if let Some((id, kind)) = running {
-        let what = if kind == "heartbeat" { "heartbeat" } else { "working" };
-        (format!("{what} #{id}"), PAL.cyan)
+    } else if let Some(id) = running {
+        (format!("working #{id}"), PAL.cyan)
     } else {
         ("idle".to_string(), "")
     };
@@ -645,23 +614,11 @@ fn droid_line(ctx: &Ctx, conn: &Connection, n: &str) -> Result<String> {
         .filter_map(|s| counts.get(*s).filter(|c| **c > 0).map(|c| format!("{c} {s}")))
         .collect();
     let q = if q.is_empty() { "-".to_string() } else { q.join(", ") };
-    let mut hb = "-".to_string();
-    if cfg.heartbeat != 0 {
-        let last: Option<f64> =
-            conn.query_row("SELECT MAX(created_at) FROM tasks WHERE droid=? AND kind='heartbeat'", [n], |r| r.get(0))?;
-        let nxt = last.unwrap_or(0.0) + cfg.heartbeat as f64;
-        hb = format!("♥ {}", fmt_duration(cfg.heartbeat as f64));
-        if !config::in_active_hours_now(&cfg.active_hours) {
-            hb += &format!(" (off-hours, {})", cfg.active_hours);
-        } else if !cfg.paused() {
-            hb += &if nxt <= db::now() { " (due)".to_string() } else { format!(" (next {})", ago(nxt)) };
-        }
-    }
-    Ok(format!("{n:<14} {color}{state:<20}{} {q:<22} {hb}", PAL.reset))
+    Ok(format!("{n:<14} {color}{state:<20}{} {q}", PAL.reset))
 }
 
 fn droids_header() -> String {
-    format!("{}{:<14} {:<20} {:<22} HEARTBEAT{}", PAL.dim, "DROID", "STATE", "QUEUE", PAL.reset)
+    format!("{}{:<14} {:<20} QUEUE{}", PAL.dim, "DROID", "STATE", PAL.reset)
 }
 
 fn cmd_list(ctx: &Ctx) -> Result<i32> {
@@ -700,19 +657,13 @@ fn cmd_show(ctx: &Ctx, name: &str) -> Result<i32> {
         num(cfg.max_budget_usd),
         num(cfg.task_budget_usd)
     );
-    if cfg.heartbeat != 0 {
-        let with =
-            if cfg.heartbeat_model.is_empty() { String::new() } else { format!(" with {}", cfg.heartbeat_model) };
-        let during = if cfg.active_hours.is_empty() { String::new() } else { format!(" during {}", cfg.active_hours) };
-        println!("  heartbeat every {}{with}{during}", fmt_duration(cfg.heartbeat as f64));
-    }
     println!("  workspace: {}", cfg.cwd().display());
     println!("\n{b}persona{r}\n{}", cfg.persona().trim());
     let standing = cfg.standing();
     let standing = if standing.is_empty() { format!("{d}(none){r}") } else { standing };
     println!("\n{b}standing orders{r}\n{standing}");
     println!("\n{b}memory{r}\n{}\n", cfg.memory().trim());
-    cmd_tasks(ctx, Some(cfg.name.clone()), false, None, false, 20)
+    cmd_tasks(ctx, Some(cfg.name.clone()), false, None, 20)
 }
 
 fn open_editor(path: &Path) -> Result<()> {
@@ -731,9 +682,6 @@ fn open_editor(path: &Path) -> Result<()> {
 fn edit_task_file(ctx: &Ctx, id: i64, what: Option<&str>) -> Result<i32> {
     let conn = db::connect(ctx)?;
     let t = task_or_die(&conn, id)?;
-    if t.kind == "heartbeat" {
-        return die("heartbeats have no task files");
-    }
     ledger::ensure_files(ctx, &t, &[])?;
     match what.unwrap_or("instructions") {
         "ledger" => open_editor(&ledger::ledger_path(ctx, id))?,
@@ -845,37 +793,6 @@ fn cmd_standing(ctx: &Ctx, name: &str, order: &[String]) -> Result<i32> {
             println!("{s}");
         }
     }
-    if cfg.heartbeat == 0 {
-        println!(
-            "{}heartbeat is off for {n}, so standing orders are only context for its tasks. \
-                  Set heartbeat = \"30m\" via `droid edit {n} config`.{}",
-            PAL.dim,
-            PAL.reset,
-            n = cfg.name
-        );
-    }
-    Ok(0)
-}
-
-fn cmd_heartbeat(ctx: &Ctx, name: &str, wait: bool) -> Result<i32> {
-    let cfg = config::load(ctx, name, false)?;
-    let conn = db::connect(ctx)?;
-    let open: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM tasks WHERE droid=? AND kind='heartbeat' AND status IN ('pending','running')",
-            [&cfg.name],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let tid = match open {
-        Some(id) => id,
-        None => daemon::enqueue_heartbeat(&conn, &cfg.name)?,
-    };
-    println!("#{tid} heartbeat for {}{}", cfg.name, if open.is_some() { " (already queued)" } else { "" });
-    daemon_hint(ctx);
-    if wait {
-        return follow_task(&conn, tid, false);
-    }
     Ok(0)
 }
 
@@ -952,14 +869,7 @@ fn wait_quiet(conn: &Connection, tid: i64) -> Result<i32> {
     Ok(1)
 }
 
-fn cmd_tasks(
-    ctx: &Ctx,
-    droid: Option<String>,
-    all: bool,
-    status: Option<String>,
-    heartbeats: bool,
-    limit: i64,
-) -> Result<i32> {
+fn cmd_tasks(ctx: &Ctx, droid: Option<String>, all: bool, status: Option<String>, limit: i64) -> Result<i32> {
     let conn = db::connect(ctx)?;
     let mut clauses: Vec<String> = vec![];
     let mut vals: Vec<Value> = vec![];
@@ -973,9 +883,6 @@ fn cmd_tasks(
         vals.push(s.into());
     } else if !all {
         clauses.push("status IN ('pending','running','blocked')".into());
-    }
-    if !heartbeats {
-        clauses.push("(kind!='heartbeat' OR status='running')".into());
     }
     let mut sql = "SELECT * FROM tasks".to_string();
     if !clauses.is_empty() {
@@ -1007,7 +914,7 @@ fn cmd_tasks(
         } else {
             String::new()
         };
-        let mut kind = if t.kind == "heartbeat" { "♥".to_string() } else { t.kind.clone() };
+        let mut kind = t.kind.clone();
         if t.is_recurring() {
             kind += "↻";
         }
@@ -1072,20 +979,18 @@ fn cmd_task_show(ctx: &Ctx, id: i64) -> Result<i32> {
     if !t.body.is_empty() {
         println!("\n{}", t.body.trim());
     }
-    if t.kind != "heartbeat" {
-        let ip = ledger::instructions_path(ctx, t.id);
-        let lp = ledger::ledger_path(ctx, t.id);
-        if ip.exists() || lp.exists() {
-            println!("\n{b}files{r}  {d}(droid edit {} [instructions|ledger]){r}", t.id);
-            println!("  {}\n  {}", ip.display(), lp.display());
-        }
-        let rm = Roadmap::parse(&ledger::read_ledger(ctx, t.id));
-        if !rm.is_empty() {
-            println!("\n{b}roadmap{r}  {}/{} done", rm.done_count(), rm.items.len());
-            for it in &rm.items {
-                let mark = if it.done { format!("{}✔{r}", PAL.green) } else { "·".into() };
-                println!("  {mark} {}", it.text);
-            }
+    let ip = ledger::instructions_path(ctx, t.id);
+    let lp = ledger::ledger_path(ctx, t.id);
+    if ip.exists() || lp.exists() {
+        println!("\n{b}files{r}  {d}(droid edit {} [instructions|ledger]){r}", t.id);
+        println!("  {}\n  {}", ip.display(), lp.display());
+    }
+    let rm = Roadmap::parse(&ledger::read_ledger(ctx, t.id));
+    if !rm.is_empty() {
+        println!("\n{b}roadmap{r}  {}/{} done", rm.done_count(), rm.items.len());
+        for it in &rm.items {
+            let mark = if it.done { format!("{}✔{r}", PAL.green) } else { "·".into() };
+            println!("  {mark} {}", it.text);
         }
     }
     let ns = db::notes(&conn, t.id, 1000)?;
@@ -1373,7 +1278,7 @@ fn cmd_status(ctx: &Ctx) -> Result<i32> {
     }
     let recent = db::query_tasks(
         &conn,
-        "SELECT * FROM tasks WHERE status IN ('done','failed') AND kind!='heartbeat'
+        "SELECT * FROM tasks WHERE status IN ('done','failed')
          AND updated_at>? ORDER BY updated_at DESC LIMIT 8",
         [db::now() - 86400.0],
     )?;
@@ -1496,8 +1401,8 @@ fn cmd_prune(ctx: &Ctx, older: Option<String>) -> Result<i32> {
         Some(o) => config::parse_duration(&o)?,
         None => config::load_global(ctx)?.retention,
     };
-    let (hb, files) = daemon::prune(&db::connect(ctx)?, retention)?;
-    println!("pruned {hb} heartbeat(s) and {files} log file(s) older than {}", fmt_duration(retention as f64));
+    let files = daemon::prune(&db::connect(ctx)?, retention)?;
+    println!("pruned {files} log file(s) older than {}", fmt_duration(retention as f64));
     Ok(0)
 }
 

@@ -74,10 +74,7 @@ pub fn task_budget(cfg: &DroidConfig, task: &Task) -> f64 {
     task.budget_usd.unwrap_or(cfg.task_budget_usd)
 }
 
-pub fn run_budget(cfg: &DroidConfig, task: Option<&Task>, heartbeat: bool) -> f64 {
-    if heartbeat {
-        return cfg.heartbeat_budget_usd;
-    }
+pub fn run_budget(cfg: &DroidConfig, task: Option<&Task>) -> f64 {
     let mut budget = cfg.max_budget_usd;
     if let Some(task) = task {
         let remaining = (task_budget(cfg, task) - task.cost_usd).max(MIN_RUN_BUDGET);
@@ -92,13 +89,13 @@ fn rule_path(p: &Path) -> String {
 }
 
 /// Every run is a fresh session: there is no `--resume`. The task's files are its memory.
-pub fn build_command(ctx: &Ctx, cfg: &DroidConfig, prompt: &str, heartbeat: bool, task: Option<&Task>) -> Vec<String> {
+pub fn build_command(ctx: &Ctx, cfg: &DroidConfig, prompt: &str, task: Option<&Task>) -> Vec<String> {
     let claude = ctx.which("claude").map_or("claude".into(), |p| p.to_string_lossy().into_owned());
     let mut allowed = vec![DROID_TOOL.to_string()];
     allowed.extend(cfg.allowed_tools.iter().cloned());
     let mut denied = cfg.disallowed_tools.clone();
     let mut dirs = vec![cfg.dir.to_string_lossy().into_owned()];
-    if let Some(t) = task.filter(|t| t.kind != "heartbeat") {
+    if let Some(t) = task {
         // the ledger is the droid's to edit; instructions.md is the operator's (also mode 0444)
         allowed.push(format!("Edit({})", rule_path(&ledger::ledger_path(ctx, t.id))));
         denied.push(format!("Edit({})", rule_path(&ledger::instructions_path(ctx, t.id))));
@@ -118,14 +115,13 @@ pub fn build_command(ctx: &Ctx, cfg: &DroidConfig, prompt: &str, heartbeat: bool
         "--allowedTools".into(),
         allowed.join(","),
     ];
-    let model = if heartbeat && !cfg.heartbeat_model.is_empty() { &cfg.heartbeat_model } else { &cfg.model };
-    if !model.is_empty() {
-        cmd.extend(["--model".into(), model.clone()]);
+    if !cfg.model.is_empty() {
+        cmd.extend(["--model".into(), cfg.model.clone()]);
     }
     if !cfg.effort.is_empty() {
         cmd.extend(["--effort".into(), cfg.effort.clone()]);
     }
-    let budget = run_budget(cfg, task, heartbeat);
+    let budget = run_budget(cfg, task);
     if budget != 0.0 {
         cmd.extend(["--max-budget-usd".into(), format!("{budget:.2}")]);
     }
@@ -171,41 +167,35 @@ pub fn execute(ctx: &Ctx, conn: &Connection, task: &Task, shutdown: &AtomicBool)
     fs::create_dir_all(cfg.cwd())?;
     let runs_dir = cfg.dir.join("runs");
     fs::create_dir_all(&runs_dir)?;
-    let heartbeat = task.kind == "heartbeat";
 
     let budget = task_budget(&cfg, task);
-    if !heartbeat && task.cost_usd >= budget {
+    if task.cost_usd >= budget {
         pause(ctx, conn, task, &format!("task budget ${budget:.2} exhausted"))?;
         return Ok(None);
     }
     if let Some(cap) = task.max_iterations.filter(|c| *c != 0)
-        && !heartbeat
         && task.iterations >= cap
     {
         pause(ctx, conn, task, &format!("iteration cap ({cap}) reached"))?;
         return Ok(None);
     }
 
-    let before = if heartbeat {
-        None
-    } else {
-        let earlier = db::notes(conn, task.id, 1000)?
-            .into_iter()
-            .filter(|n| n.author == "operator")
-            .map(|n| (n.created_at, n.body))
-            .collect::<Vec<_>>();
-        ledger::ensure_files(ctx, task, &earlier)?;
-        Some(ledger::read_ledger(ctx, task.id))
-    };
+    let earlier = db::notes(conn, task.id, 1000)?
+        .into_iter()
+        .filter(|n| n.author == "operator")
+        .map(|n| (n.created_at, n.body))
+        .collect::<Vec<_>>();
+    ledger::ensure_files(ctx, task, &earlier)?;
+    let before = ledger::read_ledger(ctx, task.id);
     let iteration = task.iterations + 1;
     let log_path = runs_dir.join(format!("{:05}-{iteration:03}-{}.jsonl", task.id, db::now() as i64));
     let run_id = db::start_run(conn, task.id, &cfg.name, iteration, &log_path.to_string_lossy())?;
     let prompt = prompts::run_prompt(ctx, conn, task, &cfg)?;
-    let cmd = build_command(ctx, &cfg, &prompt, heartbeat, Some(task));
+    let cmd = build_command(ctx, &cfg, &prompt, Some(task));
 
     log::info!(target: TARGET, "run {run_id}: droid={} task=#{} ({}) iter={iteration}", cfg.name, task.id, task.kind);
     let out = spawn(ctx, conn, &cmd, &prompt, &cfg, task.id, run_id, &log_path, shutdown)?;
-    finalize(ctx, conn, &cfg, task.id, run_id, &out, before.as_deref())?;
+    finalize(ctx, conn, &cfg, task.id, run_id, &out, Some(&before))?;
     Ok(Some(out))
 }
 
@@ -458,9 +448,6 @@ pub fn kill(pgid: i32, sig: i32) {
 }
 
 fn notify_task(ctx: &Ctx, task: &Task, event: &str, message: &str) {
-    if task.kind == "heartbeat" && event == "done" {
-        return;
-    }
     notify::send(ctx, event, &task.droid, task.id, &task.title, message);
 }
 
@@ -532,7 +519,7 @@ fn route_goal(ctx: &Ctx, cfg: &DroidConfig, out: &Outcome, before: &Roadmap, aft
 /// The droid may already have settled the task mid-run (`droid done/block/fail/snooze`),
 /// so the task's current status wins over anything inferred from the run, and settled
 /// tasks always go through the same notify / recurring / unread-message handling.
-/// `ledger_before` is the ledger as the run started (None for heartbeats).
+/// `ledger_before` is the ledger as the run started (None if unknown).
 pub fn finalize(
     ctx: &Ctx,
     conn: &Connection,
@@ -560,10 +547,8 @@ pub fn finalize(
     let kind = task.kind.as_str();
     let cost = task.cost_usd + out.cost;
     let mut upd = Upd { cost_usd: Some(cost), ..Default::default() };
-    if kind != "heartbeat" {
-        // kept only so the operator can open the last conversation; runs never resume it
-        upd.session_id = Some(out.session_id.clone().or_else(|| task.session_id.clone()));
-    }
+    // kept only so the operator can open the last conversation; runs never resume it
+    upd.session_id = Some(out.session_id.clone().or_else(|| task.session_id.clone()));
     // A worker on a goal blocked, failed, finished its item or escalated mid-run.
     let handoff = task.handoff.clone().filter(|_| status == "running");
     if let Some(to) = &handoff {
@@ -616,7 +601,7 @@ pub fn finalize(
         db::add_note(conn, task_id, "runtime", &format!("Run {run_id} failed: {}", head(&out.error, 500)))?;
     }
 
-    let ledger_after = if kind == "heartbeat" { String::new() } else { ledger::read_ledger(ctx, task_id) };
+    let ledger_after = ledger::read_ledger(ctx, task_id);
     let roadmap = Roadmap::parse(&ledger_after);
 
     // --- the run left the task open: decide what happens next ---
@@ -626,7 +611,7 @@ pub fn finalize(
             status = "pending".into();
             upd.not_before = Some(0.0);
         } else if !out.ok {
-            if kind == "heartbeat" || errors >= cfg.max_errors {
+            if errors >= cfg.max_errors {
                 status = "failed".into();
                 upd.result = Some(Some(head(&out.error, 4000).into()));
             } else {
@@ -659,7 +644,7 @@ pub fn finalize(
                     &format!("Paused: {reason}. `droid msg {task_id} ...` replies to the coordinator."),
                 )?;
             }
-        } else if kind == "heartbeat" || roadmap.is_empty() || roadmap.complete() {
+        } else if roadmap.is_empty() || roadmap.complete() {
             // no checklist: a one-sitting task, done with its final message
             status = "done".into();
             upd.result = Some(Some(out.result.clone()));
@@ -675,7 +660,7 @@ pub fn finalize(
     }
 
     // --- open tasks pause at their caps, whether they ended the run or snoozed ---
-    if kind != "heartbeat" && status == "pending" {
+    if status == "pending" {
         let reason = match task.max_iterations.filter(|c| *c != 0) {
             Some(cap) if iterations >= cap => Some(format!("iteration cap ({cap}) reached")),
             _ if cost >= task_budget(cfg, &task) => Some("task budget exhausted".to_string()),
@@ -712,7 +697,7 @@ pub fn finalize(
         conn.query_row("SELECT COUNT(*) FROM messages WHERE task_id=? AND consumed_at IS NULL", [task_id], |r| {
             r.get(0)
         })?;
-    if unread > 0 && (status == "done" || status == "blocked") && kind != "heartbeat" {
+    if unread > 0 && (status == "done" || status == "blocked") {
         db::add_note(conn, task_id, "runtime", &format!("Reopened ({status}) to read a new operator message."))?;
         upd.status = Some("pending".into());
         upd.not_before = Some(0.0);

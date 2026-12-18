@@ -260,7 +260,7 @@ const fleet = {
       h('div', { class: 'row' }, avatar(d.name, 36, dispState(d)), h('div', { style: 'flex:1;min-width:0' }, h('b', {}, d.name)), pill(dispState(d), d.blocked ? 'needs you' : d.state)),
       h('div', { class: 'cur' }, stateText(d)),
       sparkline(d.activity || [], hue(d.name)),
-      h('div', { class: 'foot' }, h('span', {}, d.heartbeat ? '♥ ' + (d.heartbeat.in_active_hours ? 'next ' + ago(d.heartbeat.next_at, o.now) : 'off-hours') : 'no heartbeat'),
+      h('div', { class: 'foot' }, h('span', {}, (d.pending || 0) + ' queued'),
         h('span', {}, usd(d.spend_24h || 0) + ' · 24h')));
     fill($view, h('div', { class: 'page' },
       h('h1', {}, 'Fleet'),
@@ -314,7 +314,7 @@ function toolGroup(run, idx, tools) {
 
 function runBlock(item, c, live) {
   const out = [];
-  const title = item.kind === 'heartbeat' ? '♥ Heartbeat' : 'Run ' + item.run_id + (item.task_title ? ' · #' + item.task_id + ' ' + item.task_title : '');
+  const title = 'Run ' + item.run_id + (item.task_title ? ' · #' + item.task_id + ' ' + item.task_title : '');
   const dur = (item.ended_at || OV.now) - item.started_at;
   out.push(h('div', { class: 'sys' }, h('span', { class: 'hr' }), title + ' · ' + clock(item.started_at) + ' · ' + fmtDur(dur) + (item.cost_usd ? ' · ' + usd(item.cost_usd) : ''),
     h('span', { class: 'hr' }), item.has_log && c && c.events.some(e => e.k === 'prompt') ? h('button', { class: 'btn sm', onclick: () => { showPrompt.has(item.run_id) ? showPrompt.delete(item.run_id) : showPrompt.add(item.run_id); render(); } }, showPrompt.has(item.run_id) ? 'Hide prompt' : 'Prompt') : null));
@@ -338,7 +338,7 @@ function runBlock(item, c, live) {
 function chatNodes(tl, d) {
   const items = tl.items, out = [];
   const runs = items.filter(i => i.type === 'run');
-  const recent = new Set(runs.filter(r => r.kind !== 'heartbeat').slice(-3).map(r => r.run_id));
+  const recent = new Set(runs.slice(-3).map(r => r.run_id));
   let day = null;
   for (const it of items) {
     const dl = dayLabel(it.t);
@@ -353,10 +353,10 @@ function chatNodes(tl, d) {
     } else if (it.type === 'note') {
       out.push(h('div', { class: 'msg droid note', title: clock(it.t) }, h('div', { class: 'who' }, it.author + ' · note on #' + it.task_id), h('div', { class: 'bub' }, md(it.body))));
     } else if (it.type === 'run') {
-      const open = expanded.has(it.run_id) || it.status === 'running' || (recent.has(it.run_id) && it.kind !== 'heartbeat');
+      const open = expanded.has(it.run_id) || it.status === 'running' || recent.has(it.run_id);
       if (open && it.has_log) out.push(...runBlock(it, runCache.get(it.run_id), it.status === 'running'));
       else out.push(h('div', { class: 'runh' }, h('button', { onclick: () => { expanded.add(it.run_id); render(); } },
-        (it.kind === 'heartbeat' ? '♥ Heartbeat' : 'Run ' + it.run_id + ' · #' + it.task_id) + ' · ' + clock(it.t) + ' · ' + it.status + (it.summary ? ' — ' + it.summary.slice(0, 80) : ''))));
+        ('Run ' + it.run_id + ' · #' + it.task_id) + ' · ' + clock(it.t) + ' · ' + it.status + (it.summary ? ' — ' + it.summary.slice(0, 80) : ''))));
     }
   }
   if (!items.length) out.push(h('div', { class: 'empty' }, 'Nothing here yet. Send ' + d.name + ' a message to give it its first task.'));
@@ -425,10 +425,9 @@ function escalate(t) {
 function inspector(d, o, tl) {
   const tabs = [['overview', 'Overview'], ['persona', 'Persona'], ['memory', 'Memory'], ['standing', 'Orders'], ['config', 'Config']];
   const tasks = (d.tasks || []);
-  const active = tasks.filter(t => t.kind !== 'heartbeat' && !['done', 'failed', 'cancelled'].includes(t.status));
+  const active = tasks.filter(t => !['done', 'failed', 'cancelled'].includes(t.status));
   const goal = active.find(t => t.status === 'running') || active.find(t => t.status === 'blocked') || active[0];
   const kv = (k, v) => v == null || v === false ? null : h('div', { class: 'kv' }, h('span', {}, k), h('span', {}, v));
-  const hb = d.heartbeat;
   let body;
   if (inspTab === 'overview') {
     const pct = (a, b) => Math.min(100, Math.round(a / b * 100));
@@ -442,9 +441,7 @@ function inspector(d, o, tl) {
           h('div', { class: 'cap' }, h('span', {}, usd(goal.cost_usd) + ' of ' + usd(goal.budget_usd)), h('span', {}, 'budget'))] : h('div', { class: 'cap' }, h('span', {}, usd(goal.cost_usd) + ' spent'))) :
         h('div', { class: 'goal dim' }, 'Nothing in progress'),
       h('div', { class: 'group' }, kv('Status', d.state), kv('Queue', (d.pending || 0) + ' pending' + (d.blocked ? ', ' + d.blocked + ' blocked' : '')),
-        kv('Spend (24h)', usd(d.spend_24h || 0)),
-        hb ? kv('Heartbeat', 'every ' + fmtDur(hb.every_s)) : kv('Heartbeat', 'off'),
-        hb ? kv('Next check-in', hb.in_active_hours ? ago(hb.next_at, o.now) : 'off-hours ' + hb.active_hours) : null),
+        kv('Spend (24h)', usd(d.spend_24h || 0))),
       h('div', {}, h('div', { class: 'sec', style: 'padding-left:0' }, 'Last 24 hours'), sparkline(d.activity || [], hue(d.name))),
       h('div', {}, h('div', { class: 'sec', style: 'padding-left:0' }, 'Recent tasks'),
         tasks.length ? h('div', { class: 'mini' }, tasks.slice(0, 8).map(t => h('div', { class: 'li', onclick: goTo('#/task/' + t.id) }, h('span', { class: 'ti' }, '#' + t.id + ' ' + t.title), pill(t.status)))) : h('div', { class: 'dim' }, 'None')),
@@ -547,7 +544,7 @@ function droidView(name) {
       const [d, tl] = await Promise.all([api('/api/droid/' + encodeURIComponent(name)), api('/api/droid/' + encodeURIComponent(name) + '/timeline')]);
       OV.now = tl.now;
       const runs = tl.items.filter(i => i.type === 'run');
-      const recent = new Set(runs.filter(r => r.kind !== 'heartbeat').slice(-3).map(r => r.run_id));
+      const recent = new Set(runs.slice(-3).map(r => r.run_id));
       await Promise.all(runs.filter(r => r.has_log && (expanded.has(r.run_id) || recent.has(r.run_id) || r.status === 'running')).map(r => loadRun(r)));
       const sig = JSON.stringify([tl.items, tl.blocked, [...runCache].map(([k, c]) => [k, c.events.length, c.state])]);
       const changed = !D.data || D.sig !== sig;
@@ -568,7 +565,7 @@ function taskTable(tasks, now) {
   return h('table', {}, h('thead', {}, h('tr', {}, ['', 'Task', 'Status', 'Iter', 'Cost', 'Updated'].map(x => h('th', {}, x)))),
     h('tbody', {}, tasks.map(t => h('tr', { class: 'click', onclick: goTo('#/task/' + t.id) },
       h('td', {}, avatar(t.droid, 22)),
-      h('td', {}, h('b', {}, t.title), h('div', { class: 'dim' }, '#' + t.id + ' · ' + t.droid + ' · ' + (t.kind === 'heartbeat' ? '♥ heartbeat' : t.kind) + (t.every_s ? ' ↻' : ''))),
+      h('td', {}, h('b', {}, t.title), h('div', { class: 'dim' }, '#' + t.id + ' · ' + t.droid + ' · ' + t.kind + (t.every_s ? ' ↻' : ''))),
       h('td', {}, pill(t.status)),
       h('td', {}, t.max_iterations ? t.iterations + '/' + t.max_iterations : t.iterations),
       h('td', {}, usd(t.cost_usd) + (t.budget_usd != null ? ' / ' + usd(t.budget_usd) : '')),
@@ -584,12 +581,11 @@ function tasksView(query) {
       const sel = (name, opts) => h('select', { onchange: apply, 'aria-label': name }, opts.map(([v, l]) => h('option', { value: v, selected: (q.get(name) || opts[0][0]) === v }, l || v)));
       const droid = sel('droid', [['', 'All droids'], ...OV.droids.map(x => [x.name, x.name])]);
       const status = sel('status', [['active', 'Active'], ['all', 'All'], ...['pending', 'running', 'blocked', 'done', 'failed', 'cancelled'].map(s => [s, s])]);
-      const kind = sel('kind', [['any', 'Any kind'], ['task', 'Task'], ['goal', 'Goal'], ['heartbeat', 'Heartbeat']]);
+      const kind = sel('kind', [['any', 'Any kind'], ['task', 'Task'], ['goal', 'Goal']]);
       function apply() {
         const p = new URLSearchParams();
         if (droid.value) p.set('droid', droid.value);
         p.set('status', status.value); p.set('kind', kind.value);
-        if (kind.value === 'heartbeat') p.set('heartbeats', '1');
         go('#/tasks?' + p);
       }
       fill($view, h('div', { class: 'page' }, h('h1', {}, 'Tasks'), h('div', { class: 'filters' }, droid, status, kind), taskTable(r.tasks, r.now)));
@@ -687,14 +683,14 @@ function taskView(id) {
           live && t.kind === 'task' ? h('button', { class: 'btn', title: 'Hand it to the coordinator to plan across the crew', onclick: () => escalate(t) }, 'Make it a goal') : null,
           live ? h('button', { class: 'btn danger', onclick: () => { if (confirm('Cancel #' + t.id + (t.status === 'running' ? ' and kill its run' : '') + '?')) act('/api/cancel', { id: t.id, expect: t.status }); } }, 'Cancel task') : null),
         h('form', { class: 'reply', onsubmit: ev => { ev.preventDefault(); if (input.value.trim()) act('/api/msg', { id: t.id, text: input.value, no_wake: false }, () => { input.value = ''; }); } }, input, h('button', { class: 'btn' }, 'Send')),
-        t.kind !== 'heartbeat' ? [
+        [
           h('h2', {}, 'Roadmap' + (d.roadmap.total ? ' · ' + d.roadmap.done + ' of ' + d.roadmap.total : '')),
           roadmapList(d.roadmap, isGoal),
           isGoal ? [h('h2', {}, 'Hand-offs'), route.length ? h('ul', { class: 'trail' }, route.map(n => h('li', {}, h('span', {}, n.body), h('span', { class: 'dim' }, ago(n.created_at, now)))))
             : h('div', { class: 'dim' }, 'None yet')] : null,
           taskFile(d, 'instructions', 'Instructions', isGoal ? 'yours: every droid on this goal reads it and none can edit it' : 'yours: the droid reads it every run and cannot edit it'),
           taskFile(d, 'ledger', 'Ledger', isGoal ? 'shared by the coordinator and each droid it hands an item to' : 'the droid\'s working memory'),
-        ] : null,
+        ],
         h('h2', {}, 'Notes'),
         notes.length || d.queued.length ? h('div', { class: 'list' }, notes.map(n => h('div', { class: 'li' }, h('b', {}, n.author), h('span', { class: 'ti', style: 'white-space:normal' }, n.body), h('span', { class: 'dim' }, ago(n.created_at, now)))),
           d.queued.map(m => h('div', { class: 'li' }, h('b', {}, 'You'), h('span', { class: 'ti' }, m.body), pill('pending', 'queued')))) : h('div', { class: 'dim' }, 'None'),

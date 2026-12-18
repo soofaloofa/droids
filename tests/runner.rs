@@ -162,9 +162,35 @@ fn memory_and_standing_in_system_prompt() {
     let h = Home::new();
     std::fs::write(h.ctx.droid_dir("b1").join("memory.md"), "# b1 memory\n- repo uses pnpm\n").unwrap();
     h.cli(&["standing", "b1", "watch", "the", "CI"]);
+    let cfg = config::load(&h.ctx, "b1", false).unwrap();
+    for chat in [false, true] {
+        let sp = prompts::system_prompt(&cfg, chat);
+        assert!(sp.contains("repo uses pnpm"));
+        assert!(sp.contains("- watch the CI"));
+        assert!(sp.contains("Permanent rules from the operator"));
+    }
+}
+
+#[test]
+fn standing_orders_are_rules_on_every_run_not_tasks() {
+    let h = Home::new();
+    h.set_mode("plain", &[]);
+    h.cli(&["standing", "b1", "never", "push", "to", "main"]);
+    h.cli(&["give", "b1", "fix the build"]);
+    h.run_once("b1");
+    let calls = h.calls();
+    let c = &calls[0];
+    assert!(c.arg("--append-system-prompt").unwrap().contains("- never push to main"));
+    assert!(!c.arg("-p").unwrap().contains("never push to main"));
+    // standing orders alone never create work
+    assert_eq!(h.conn().query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[test]
+fn empty_standing_orders_leave_no_section() {
+    let h = Home::new();
     let sp = prompts::system_prompt(&config::load(&h.ctx, "b1", false).unwrap(), false);
-    assert!(sp.contains("repo uses pnpm"));
-    assert!(sp.contains("- watch the CI"));
+    assert!(!sp.contains("## Standing orders"));
 }
 
 #[test]
@@ -391,7 +417,7 @@ fn shutdown_requeues_without_counting() {
 #[test]
 fn views_render_without_errors() {
     let h = Home::new();
-    h.set_mode("done", &[("heartbeat", "\"30m\"")]);
+    h.set_mode("done", &[]);
     h.cli(&["give", "b1", "hello", "--body", "details"]);
     h.run_once("b1");
     h.cli(&["give", "b1", "later", "--after", "1h", "--every", "1d"]);
@@ -399,7 +425,6 @@ fn views_render_without_errors() {
     for args in [
         &["list"][..],
         &["ps", "-a"],
-        &["ps", "--heartbeats"],
         &["show", "b1"],
         &["show", "#1"],
         &["task", "show", "1"],

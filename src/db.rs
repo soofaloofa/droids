@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     droid         TEXT NOT NULL,
     title         TEXT NOT NULL,
     body          TEXT NOT NULL DEFAULT '',
-    kind          TEXT NOT NULL DEFAULT 'task',      -- task | goal (coordinator-run) | heartbeat
+    kind          TEXT NOT NULL DEFAULT 'task',      -- task | goal (coordinator-run)
     status        TEXT NOT NULL DEFAULT 'pending',   -- pending|running|done|failed|blocked|cancelled
     priority      INTEGER NOT NULL DEFAULT 0,
     not_before    REAL NOT NULL DEFAULT 0,
@@ -79,7 +79,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
 ];
 
 /// Bumped when stored data (not just columns) changes meaning; see `migrate`.
-const DATA_VERSION: i64 = 1;
+const DATA_VERSION: i64 = 2;
 
 pub fn connect(ctx: &Ctx) -> Result<Connection> {
     fs::create_dir_all(&ctx.home)?;
@@ -104,6 +104,27 @@ fn migrate(conn: &Connection) -> Result<()> {
         // A goal used to be one droid iterating on a resumed conversation. That is now
         // simply a task; `goal` means coordinator-planned work.
         conn.execute("UPDATE tasks SET kind='task' WHERE kind='goal'", [])?;
+    }
+    if version < 2 {
+        // Heartbeats were removed: drop their check-in tasks and everything hanging off them.
+        let logs: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT log_path FROM runs WHERE log_path IS NOT NULL
+                 AND task_id IN (SELECT id FROM tasks WHERE kind='heartbeat')",
+            )?;
+            stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
+        for p in logs {
+            let p = std::path::PathBuf::from(p);
+            let _ = fs::remove_file(p.with_extension("stderr"));
+            let _ = fs::remove_file(p);
+        }
+        for (table, col) in [("runs", "task_id"), ("notes", "task_id"), ("messages", "task_id"), ("tasks", "id")] {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE {col} IN (SELECT id FROM tasks WHERE kind='heartbeat')"),
+                [],
+            )?;
+        }
     }
     if version < DATA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version={DATA_VERSION}"))?;

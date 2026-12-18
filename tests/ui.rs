@@ -80,12 +80,6 @@ fn views_with_data() {
     let b = add(&h, "beta", "blocked");
     db::update_task(&h.conn(), b, &Upd { result: Some(Some("need input".into())), ..Default::default() }).unwrap();
     let c = add(&h, "gamma", "done"); // NULL result, NULL budget
-    let hb = {
-        let conn = h.conn();
-        let id = db::add_task(&conn, &NewTask { kind: "heartbeat".into(), ..NewTask::new("b1", "hb") }).unwrap();
-        db::update_task(&conn, id, &Upd::status("done")).unwrap();
-        id
-    };
     let o = j(&get(&s, "/api/overview"));
     assert_eq!(o["droids"][0]["name"], "b1");
     assert_eq!(o["droids"][0]["state"], "idle");
@@ -94,9 +88,9 @@ fn views_with_data() {
     let ids = |q: &str| -> Vec<i64> {
         j(&get(&s, q))["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect()
     };
-    assert_eq!(ids("/api/tasks"), vec![b, a]); // active only, no heartbeats
+    assert_eq!(ids("/api/tasks"), vec![b, a]); // active only
     assert_eq!(ids("/api/tasks?status=all"), vec![c, b, a]);
-    assert_eq!(ids("/api/tasks?status=all&kind=heartbeat"), vec![hb]);
+    assert_eq!(get(&s, "/api/tasks?kind=heartbeat").status, 400);
     assert_eq!(ids("/api/tasks?status=done&droid=b1"), vec![c]);
     assert_eq!(get(&s, "/api/tasks?status=zzz").status, 400);
     let d = j(&get(&s, &format!("/api/task/{c}")));
@@ -369,32 +363,24 @@ fn timeline_and_events_of_a_real_run() {
 }
 
 #[test]
-fn timeline_window_counts_real_work_not_heartbeats() {
+fn timeline_window_holds_the_latest_runs() {
     let h = Home::new();
     let s = server(&h);
-    let work = add(&h, "real work", "done");
-    let hb = {
-        let conn = h.conn();
-        db::add_task(&conn, &NewTask { kind: "heartbeat".into(), ..NewTask::new("b1", "hb") }).unwrap()
-    };
+    let old = add(&h, "old work", "done");
+    let new = add(&h, "new work", "done");
     let conn = h.conn();
     let now = db::now();
-    conn.execute(
-        "INSERT INTO runs (task_id,droid,iteration,status,started_at) VALUES (?,?,1,'ok',?)",
-        rusqlite::params![work, "b1", now - 10000.0],
-    )
-    .unwrap();
-    for i in 0..30 {
+    for (task, at) in [(old, now - 10000.0), (new, now - 9000.0)] {
         conn.execute(
             "INSERT INTO runs (task_id,droid,iteration,status,started_at) VALUES (?,?,1,'ok',?)",
-            rusqlite::params![hb, "b1", now - 9000.0 + i as f64],
+            rusqlite::params![task, "b1", at],
         )
         .unwrap();
     }
     let t = j(&get(&s, "/api/droid/b1/timeline?runs=1"));
     let runs: Vec<&Value> = t["items"].as_array().unwrap().iter().filter(|i| i["type"] == "run").collect();
-    assert_eq!(runs.len(), 31, "30 heartbeats must not push the one real run out of the window");
-    assert!(runs.iter().any(|r| r["task_id"] == work));
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["task_id"], new);
     // an empty droid and a bogus `runs` value still answer
     assert_eq!(get(&s, "/api/droid/b1/timeline?runs=abc").status, 200);
 }
@@ -448,7 +434,7 @@ fn save_config_validates_before_writing() {
     let s = server(&h);
     let f = h.ctx.droid_dir("b1").join("droid.toml");
     let old = std::fs::read_to_string(&f).unwrap();
-    for bad in ["model = [", "permission_mode = \"yolo\"", "max_budget_usd = \"lots\"", "active_hours = \"nope\""] {
+    for bad in ["model = [", "permission_mode = \"yolo\"", "max_budget_usd = \"lots\"", "run_timeout = \"soon\""] {
         let r = save(&s, "config", bad, &old);
         assert_eq!(r.status, 400, "{bad}: {}", String::from_utf8_lossy(&r.body));
         assert_eq!(std::fs::read_to_string(&f).unwrap(), old, "bad config must not be written");
